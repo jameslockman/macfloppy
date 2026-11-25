@@ -1,0 +1,90 @@
+import Foundation
+
+public enum HFSImageFormat: String, Sendable {
+    case raw = "Raw sectors"
+    case diskCopy42 = "Disk Copy 4.2"
+}
+
+struct DiskImage: Sendable {
+    let format: HFSImageFormat
+    let sectors: Data
+    private let header: Data
+    private let tags: Data
+
+    var supportsForkReplacement: Bool { tags.isEmpty }
+
+    init(data: Data) throws {
+        let reader = Binary(bytes: data)
+        // A raw HFS boot block can contain arbitrary bytes, including DC42's short magic.
+        if data.count >= 2048, data.count % 512 == 0, try reader.u16(1024) == 0x4244 {
+            format = .raw
+            sectors = data
+            header = Data()
+            tags = Data()
+            return
+        }
+        if data.count >= 84, try reader.u8(0) <= 63, try reader.u16(82) == 0x0100 {
+            let size = Int(try reader.u32(64))
+            let tagSize = Int(try reader.u32(68))
+            let encoding = Int(try reader.u8(80))
+            let capacities = [409_600, 819_200, 737_280, 1_474_560]
+            guard capacities.indices.contains(encoding), size == capacities[encoding] else {
+                throw HFSError.invalid("Disk Copy 4.2 disk encoding and data size disagree")
+            }
+            guard tagSize == 0 || tagSize == size / 512 * 12,
+                  data.count == 84 + size + tagSize else {
+                throw HFSError.invalid("Disk Copy 4.2 data/tag lengths do not match the file (\(data.count) bytes)")
+            }
+            let sectors = try reader.data(84, size)
+            let tags = try reader.data(84 + size, tagSize)
+            guard Self.checksum(sectors) == (try reader.u32(72)) else {
+                throw HFSError.invalid("Disk Copy 4.2 data checksum mismatch; image may be damaged")
+            }
+            // DC42 excludes the first sector's 12 tag bytes from its tag checksum.
+            guard Self.checksum(Data(tags.dropFirst(12))) == (try reader.u32(76)) else {
+                throw HFSError.invalid("Disk Copy 4.2 tag checksum mismatch; image may be damaged")
+            }
+            format = .diskCopy42
+            self.sectors = sectors
+            header = try reader.data(0, 84)
+            self.tags = tags
+            return
+        }
+        if data.starts(with: [0x1f, 0x8b]) || data.starts(with: [0x50, 0x4b, 0x03, 0x04]) {
+            throw HFSError.unsupported("compressed archive; decompress it first, then open the raw or Disk Copy 4.2 image")
+        }
+        if data.count >= 512, data.suffix(512).starts(with: Data("koly".utf8)) {
+            throw HFSError.unsupported("UDIF/DMG container; convert it to raw sectors or Disk Copy 4.2 first")
+        }
+        guard data.count % 512 == 0 else {
+            throw HFSError.unsupported("unrecognized image container (\(data.count) bytes). Open raw sector data or an uncompressed Disk Copy 4.2 image; the filename extension alone does not identify its format")
+        }
+        format = .raw
+        sectors = data
+        header = Data()
+        tags = Data()
+    }
+
+    func replacingSectors(with replacement: Data) throws -> Data {
+        guard replacement.count == sectors.count else {
+            throw HFSError.invalid("replacement image changed sector-data length")
+        }
+        guard supportsForkReplacement else {
+            throw HFSError.unsupported("Disk Copy 4.2 images with sector tags are read-only; edits could invalidate tag metadata")
+        }
+        if format == .raw { return replacement }
+        var result = header
+        result.put32(Self.checksum(replacement), at: 72)
+        result.append(replacement)
+        return result
+    }
+
+    private static func checksum(_ data: Data) -> UInt32 {
+        var sum: UInt32 = 0
+        for offset in stride(from: 0, to: data.count, by: 2) {
+            sum = sum &+ (UInt32(data[offset]) << 8 | UInt32(data[offset + 1]))
+            sum = (sum >> 1) | (sum << 31)
+        }
+        return sum
+    }
+}
