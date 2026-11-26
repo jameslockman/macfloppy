@@ -17,6 +17,7 @@ let package = Package(
         .executableTarget(name: "MacFloppyApp", dependencies: ["HFSCore", "FloppyIO"]),
         .executableTarget(name: "MacFloppyFS", dependencies: ["HFSCore"],
                           swiftSettings: [.unsafeFlags(["-application-extension"])]),
-        .testTarget(name: "HFSCoreTests", dependencies: ["HFSCore", "FloppyIO"])
+        .testTarget(name: "HFSCoreTests", dependencies: ["HFSCore", "FloppyIO"]),
+        .testTarget(name: "MacFloppyAppTests", dependencies: ["MacFloppyApp", "HFSCore"])
     ]
 )

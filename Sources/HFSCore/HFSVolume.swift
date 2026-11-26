@@ -9,6 +9,7 @@ public struct HFSEntry: Sendable, Identifiable {
     public let parentID: UInt32
     public let name: String
     public let isDirectory: Bool
+    public let isLocked: Bool
     public let dataSize: Int
     public let resourceSize: Int
     public let finderInfo: Data
@@ -139,7 +140,12 @@ public struct HFSVolume: Sendable {
             guard dataSize <= dataAllocatedSize, resourceSize <= resourceAllocatedSize,
                   dataAllocatedSize <= data.count, resourceAllocatedSize <= data.count,
                   dataAllocatedSize % size == 0, resourceAllocatedSize % size == 0 else {
-                throw HFSError.invalid("invalid fork physical length")
+                throw HFSError.invalid("""
+                    invalid fork physical length for catalog item “\(name)” (ID \(id), catalog node \(record.offset / 512)).
+                    Data fork: \(dataSize) bytes used, \(dataAllocatedSize) bytes allocated.
+                    Resource fork: \(resourceSize) bytes used, \(resourceAllocatedSize) bytes allocated.
+                    Each fork's used length must not exceed its allocation; allocations must fit within the \(data.count)-byte image and be multiples of the \(size)-byte allocation block size.
+                    """)
             }
             let dataExtents = directory ? [] : try Self.extents(r, at: body + 74, blocks: blocks)
             let resourceExtents = directory ? [] : try Self.extents(r, at: body + 86, blocks: blocks)
@@ -147,7 +153,8 @@ public struct HFSVolume: Sendable {
                 + r.data(body + (directory ? 38 : 56), 16)
             let created = try r.u32(body + (directory ? 10 : 44))
             let modified = try r.u32(body + (directory ? 14 : 48))
-            entries.append(HFSEntry(id: id, parentID: parent, name: name, isDirectory: directory,
+            let locked = directory ? false : try r.u8(body + 2) & 1 != 0
+            entries.append(HFSEntry(id: id, parentID: parent, name: name, isDirectory: directory, isLocked: locked,
                                     dataSize: dataSize, resourceSize: resourceSize, finderInfo: info,
                                     createdAt: Self.date(created), modifiedAt: Self.date(modified),
                                     dataExtents: dataExtents, resourceExtents: resourceExtents,

@@ -16,8 +16,12 @@ enum Fixture {
         header.put32(UInt32(tags.count), at: 68)
         header.put32(diskCopyChecksum(sectors), at: 72)
         header.put32(diskCopyChecksum(Data(tags.dropFirst(12))), at: 76)
-        header[80] = 3
-        header[81] = 0x22
+        switch sectors.count {
+        case 409_600: header[80] = 0; header[81] = 0x02
+        case 819_200: header[80] = 1; header[81] = 0x22
+        case 737_280: header[80] = 2; header[81] = 0x22
+        default: header[80] = 3; header[81] = 0x22
+        }
         header.put16(0x0100, at: 82)
         return header + sectors + tags
     }

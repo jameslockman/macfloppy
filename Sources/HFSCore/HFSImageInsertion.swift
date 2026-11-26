@@ -25,7 +25,7 @@ public struct HFSFileToImport: Sendable {
 public extension HFSVolume {
     /// Adds regular files to a copy. Never replaces existing entries or changes image capacity.
     func addingFiles(_ files: [HFSFileToImport], to directoryID: UInt32 = 2,
-                     modifiedAt: Date = Date()) throws -> Data {
+                     modifiedAt: Date = Date(), parentModifiedAt: Date? = nil) throws -> Data {
         guard supportsForkReplacement, cleanlyUnmounted else {
             throw HFSError.unsupported("insertion requires a clean, untagged raw or Disk Copy 4.2 image")
         }
@@ -38,6 +38,7 @@ public extension HFSVolume {
         }
         try validateWriteAllocation()
         let timestamp = try insertionTimestamp(modifiedAt)
+        let parentTimestamp = try insertionTimestamp(parentModifiedAt ?? modifiedAt)
         let nextID = try reader.u32(1054)
         guard nextID >= 16, nextID > (entries.map(\.id).max() ?? 2),
               UInt64(nextID) + UInt64(files.count) <= UInt64(UInt32.max) else {
@@ -72,14 +73,12 @@ public extension HFSVolume {
         try HFSBTreeWriter.validate(catalogData, kind: .catalog)
         try HFSBTreeWriter.validate(overflowData, kind: .extents)
         var catalogRows = try BTree(data: catalogData).records.map(\.bytes)
+        try validateCatalogThreads(catalogRows)
         let existingOverflow = try BTree(data: overflowData).records.map(\.bytes).filter {
             try Binary(bytes: $0).u32(2) != 4
         }
         let childCounts = Dictionary(grouping: entries.filter { $0.id != 2 }, by: \.parentID).mapValues(\.count)
         var foundDirectory = false
-        var directoryThreads = Set<UInt32>()
-        var fileThreads = Set<UInt32>()
-        var requiredFileThreads = Set<UInt32>()
         for index in catalogRows.indices {
             let rowReader = Binary(bytes: catalogRows[index])
             let body = (Int(try rowReader.u8(0)) + 2) & ~1
@@ -93,29 +92,10 @@ public extension HFSVolume {
                     let count = childCounts[id, default: 0] + files.count
                     guard count <= Int(UInt16.max) else { throw HFSError.unsupported("directory is full") }
                     catalogRows[index].put16(UInt16(count), at: body + 4)
-                    catalogRows[index].put32(timestamp, at: body + 14)
+                    catalogRows[index].put32(parentTimestamp, at: body + 14)
                     foundDirectory = true
                 }
-            } else if type == 2 {
-                if try rowReader.u8(body + 2) & 2 != 0 {
-                    requiredFileThreads.insert(try rowReader.u32(body + 20))
-                }
-            } else if type == 3 || type == 4 {
-                _ = try rowReader.range(body, 46)
-                let id = try rowReader.u32(2)
-                let owner = try entry(id: id)
-                guard try rowReader.u8(6) == 0, owner.isDirectory == (type == 3),
-                      try rowReader.u32(body + 10) == owner.parentID,
-                      try rowReader.name(body + 14, maximum: 31) == owner.name else {
-                    throw HFSError.invalid("catalog thread disagrees with its entry")
-                }
-                if type == 3 { directoryThreads.insert(id) }
-                else { fileThreads.insert(id) }
             }
-        }
-        guard directoryThreads == Set(entries.filter(\.isDirectory).map(\.id)),
-              fileThreads == requiredFileThreads else {
-            throw HFSError.invalid("missing or inconsistent catalog threads")
         }
         guard foundDirectory else { throw HFSError.notFound(directoryID) }
         var prepared: [Data] = []
@@ -206,7 +186,7 @@ public extension HFSVolume {
                       copy.isDirectory == original.isDirectory, copy.finderInfo == original.finderInfo,
                       copy.createdAt == original.createdAt,
                       copy.modifiedAt == (original.id == directoryID
-                          ? Date(timeIntervalSince1970: Double(timestamp) - 2_082_844_800) : original.modifiedAt) else {
+                          ? Date(timeIntervalSince1970: Double(parentTimestamp) - 2_082_844_800) : original.modifiedAt) else {
                     throw HFSError.invalid("existing entry metadata changed during insertion")
                 }
                 if !original.isDirectory {
@@ -256,7 +236,7 @@ public extension HFSVolume {
         return record + body
     }
 
-    private func overflowRecords(_ extents: [Extent], id: UInt32, resource: Bool) -> [Data] {
+    internal func overflowRecords(_ extents: [Extent], id: UInt32, resource: Bool) -> [Data] {
         var start = extents.prefix(3).reduce(0) { $0 + $1.count }
         var records: [Data] = []
         for offset in stride(from: 3, to: extents.count, by: 3) {
@@ -273,14 +253,14 @@ public extension HFSVolume {
         return records
     }
 
-    private func putExtents(_ extents: [Extent], at offset: Int, in data: inout Data) {
+    internal func putExtents(_ extents: [Extent], at offset: Int, in data: inout Data) {
         for index in 0..<3 {
             data.put16(index < extents.count ? UInt16(extents[index].start) : 0, at: offset + index * 4)
             data.put16(index < extents.count ? UInt16(extents[index].count) : 0, at: offset + index * 4 + 2)
         }
     }
 
-    private func store(_ bytes: Data, in extents: [Extent], image: inout Data) {
+    internal func store(_ bytes: Data, in extents: [Extent], image: inout Data) {
         var consumed = 0
         for extent in extents {
             let start = allocationStart + extent.start * allocationBlockSize
@@ -293,7 +273,7 @@ public extension HFSVolume {
     }
 }
 
-private func insertionTimestamp(_ date: Date) throws -> UInt32 {
+func insertionTimestamp(_ date: Date) throws -> UInt32 {
     let seconds = date.timeIntervalSince1970 + 2_082_844_800
     guard seconds.isFinite, seconds >= 0, seconds <= Double(UInt32.max) else {
         throw HFSError.unsupported("date cannot be represented in classic HFS (1904-2040)")
@@ -301,7 +281,7 @@ private func insertionTimestamp(_ date: Date) throws -> UInt32 {
     return UInt32(seconds)
 }
 
-private struct InsertionAllocator {
+struct InsertionAllocator {
     var free: [Bool]
 
     mutating func take(_ count: Int, limit: Int? = nil) throws -> [Extent] {

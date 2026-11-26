@@ -1,0 +1,283 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import HFSCore
+import FloppyIO
+
+struct ImageOutline: NSViewRepresentable {
+    @ObservedObject var model: Model
+    let volume: HFSVolume
+
+    func makeCoordinator() -> Coordinator { Coordinator(model: model) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let outline = ImageOutlineView()
+        outline.delegate = context.coordinator
+        outline.dataSource = context.coordinator
+        outline.actionCoordinator = context.coordinator
+        outline.allowsMultipleSelection = true
+        outline.allowsEmptySelection = true
+        outline.rowHeight = 28
+        outline.usesAlternatingRowBackgroundColors = false
+        outline.autoresizingMask = [.width]
+        outline.registerForDraggedTypes([NSPasteboard.PasteboardType(ImageDragPayload.type), .fileURL])
+        outline.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
+        outline.setDraggingSourceOperationMask(.copy, forLocal: false)
+        for (id, title, width) in [("name", "Name", 360.0), ("type", "Type", 70),
+                                    ("creator", "Creator", 70), ("id", "ID", 55),
+                                    ("parent", "Parent", 55), ("data", "Data bytes", 90),
+                                    ("resource", "Resource bytes", 110)] {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
+            column.title = title
+            column.width = width
+            column.minWidth = id == "name" ? 160 : 45
+            outline.addTableColumn(column)
+            if id == "name" { outline.outlineTableColumn = column }
+        }
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.documentView = outline
+        context.coordinator.outline = outline
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.update(volume: volume)
+    }
+
+    final class Node: NSObject {
+        let entry: HFSEntry
+        init(_ entry: HFSEntry) { self.entry = entry }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
+        let model: Model
+        weak var outline: NSOutlineView?
+        var groups: [UInt32: [Node]] = [:]
+        var nodes: [UInt32: Node] = [:]
+        private var displayedVolume: HFSVolume?
+        private var suppressSelection = false
+
+        init(model: Model) { self.model = model }
+
+        func update(volume: HFSVolume) {
+            guard let outline else { return }
+            if displayedVolume?.sectorData != volume.sectorData {
+                let expanded = nodes.values.filter { outline.isItemExpanded($0) }.map { $0.entry.id }
+                let all = volume.entries.filter { $0.id != 2 }.map(Node.init)
+                let changedParents = Set(all.compactMap { node -> UInt32? in
+                    guard displayedVolume != nil else { return nil }
+                    guard let old = nodes[node.entry.id] else { return node.entry.parentID }
+                    return old.entry.parentID != node.entry.parentID ? node.entry.parentID : nil
+                })
+                nodes = Dictionary(uniqueKeysWithValues: all.map { ($0.entry.id, $0) })
+                groups = Dictionary(grouping: all, by: { $0.entry.parentID })
+                displayedVolume = volume
+                suppressSelection = true
+                outline.reloadData()
+                for id in Set(expanded).union(changedParents) {
+                    if let node = nodes[id] { outline.expandItem(node) }
+                }
+                suppressSelection = false
+            }
+            let rows = IndexSet(model.selectedIDs.compactMap { nodes[$0] }.map { outline.row(forItem: $0) }.filter { $0 >= 0 })
+            if outline.selectedRowIndexes != rows {
+                suppressSelection = true
+                outline.selectRowIndexes(rows, byExtendingSelection: false)
+                suppressSelection = false
+            }
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+            groups[(item as? Node)?.entry.id ?? 2, default: []].count
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+            groups[(item as? Node)?.entry.id ?? 2, default: []][index]
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+            (item as? Node)?.entry.isDirectory == true
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+            guard let node = item as? Node, let column = tableColumn else { return nil }
+            let entry = node.entry
+            let cell = ImageOutlineCell()
+            let field = NSTextField(labelWithString: "")
+            field.lineBreakMode = .byTruncatingTail
+            field.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(field)
+            cell.textField = field
+            let key = column.identifier.rawValue
+            switch key {
+            case "name":
+                field.stringValue = entry.name
+                let icon = NSImageView()
+                icon.image = model.icons[entry.id] ?? NSImage(systemSymbolName: entry.isDirectory ? "folder" : "doc",
+                                                               accessibilityDescription: nil)
+                icon.imageScaling = .scaleProportionallyUpOrDown
+                icon.translatesAutoresizingMaskIntoConstraints = false
+                cell.addSubview(icon)
+                NSLayoutConstraint.activate([
+                    icon.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+                    icon.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+                    icon.widthAnchor.constraint(equalToConstant: 24), icon.heightAnchor.constraint(equalToConstant: 24),
+                    field.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 5)
+                ])
+            case "type": field.stringValue = entry.fileTypeName
+            case "creator": field.stringValue = entry.creatorName
+            case "id": field.stringValue = String(entry.id)
+            case "parent": field.stringValue = String(entry.parentID)
+            case "data": field.stringValue = String(entry.dataSize)
+            case "resource": field.stringValue = String(entry.resourceSize)
+            default: return nil
+            }
+            if key != "name" {
+                field.alignment = .right
+                field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 3).isActive = true
+            }
+            NSLayoutConstraint.activate([
+                field.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -3),
+                field.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            ])
+            return cell
+        }
+
+        func outlineViewSelectionDidChange(_ notification: Notification) {
+            guard !suppressSelection, let outline else { return }
+            model.selection = (outline.item(atRow: outline.selectedRow) as? Node)?.entry.id
+            model.selectedIDs = Set(outline.selectedRowIndexes.compactMap { (outline.item(atRow: $0) as? Node)?.entry.id })
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
+            guard let node = item as? Node, let volume = model.volume, !model.busy else { return nil }
+            do {
+                var ancestors: [UInt32] = []
+                var parent = node.entry.parentID
+                while parent != 2 {
+                    ancestors.append(parent)
+                    parent = try volume.entry(id: parent).parentID
+                }
+                let snapshot = try volume.copiedItems(ids: [node.entry.id]).first
+                let payload = try JSONEncoder().encode(ImageDragPayload(documentID: model.documentID, itemID: node.entry.id,
+                                                                        copiedItem: snapshot, ancestorIDs: ancestors))
+                let writer = ImagePromiseWriter(volume: volume, entry: node.entry)
+                return ImageFilePromise(entry: node.entry, delegate: writer, payloadData: payload)
+            } catch {
+                model.error = String(describing: error)
+                return nil
+            }
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo,
+                         proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
+            guard model.canInsertFiles else { return [] }
+            let proposed = item as? Node
+            let target = proposed?.entry.isDirectory == true ? proposed : nil
+            outlineView.setDropItem(target, dropChildIndex: NSOutlineViewDropOnItemIndex)
+            let pasteboard = info.draggingPasteboard
+            if pasteboard.availableType(from: [NSPasteboard.PasteboardType(ImageDragPayload.type)]) != nil {
+                return model.imageDragOperation(for: pasteboard)
+            }
+            return pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ? .copy : []
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo,
+                         item: Any?, childIndex index: Int) -> Bool {
+            let target = (item as? Node)?.entry.id ?? 2
+            return model.receivePasteboard(info.draggingPasteboard, into: target)
+        }
+
+        func menu(for row: Int) -> NSMenu {
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            let node = outline?.item(atRow: row) as? Node
+            if let node, !model.selectedIDs.contains(node.entry.id) {
+                model.selection = node.entry.id
+                if row >= 0 { outline?.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+            }
+            for (title, action) in [("New folder...", #selector(newFolder)),
+                                    ("Copy", #selector(copyItems)),
+                                    ("Paste", #selector(pasteItems)),
+                                    ("Rename...", #selector(renameItem)),
+                                    ("Move to folder...", #selector(moveItem)),
+                                    ("Delete...", #selector(deleteItem))] {
+                if node == nil && title != "New folder..." && title != "Paste" { continue }
+                let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+                item.target = self
+                item.representedObject = node?.entry.id
+                item.isEnabled = title == "Copy" ? !model.busy && !model.selectedIDs.isEmpty
+                    : model.canInsertFiles && (title != "Rename..." && title != "Move to folder..." || model.selectedIDs.count == 1)
+                menu.addItem(item)
+            }
+
+            return menu
+        }
+
+        @objc private func copyItems(_ sender: NSMenuItem) { model.copySelection() }
+        @objc private func pasteItems(_ sender: NSMenuItem) {
+            let entry = (sender.representedObject as? UInt32).flatMap { nodes[$0]?.entry }
+            model.pasteItems(into: entry.map { $0.isDirectory ? $0.id : $0.parentID } ?? 2)
+        }
+        @objc private func newFolder(_ sender: NSMenuItem) {
+            let id = sender.representedObject as? UInt32
+            let entry = id.flatMap { nodes[$0]?.entry }
+            model.createFolder(parentID: entry.map { $0.isDirectory ? $0.id : $0.parentID } ?? 2)
+        }
+        @objc private func renameItem(_ sender: NSMenuItem) {
+            if let id = sender.representedObject as? UInt32 { model.renameItem(id) }
+        }
+        @objc private func moveItem(_ sender: NSMenuItem) {
+            if let id = sender.representedObject as? UInt32 { model.chooseMoveDestination(id) }
+        }
+        @objc private func deleteItem(_ sender: NSMenuItem) {
+            model.deleteSelection()
+        }
+    }
+}
+
+final class ImageOutlineCell: NSTableCellView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+final class ImageOutlineView: NSOutlineView {
+    weak var actionCoordinator: ImageOutline.Coordinator?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        actionCoordinator?.menu(for: row(at: convert(event.locationInWindow, from: nil)))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let row = row(at: convert(event.locationInWindow, from: nil))
+        if event.modifierFlags.contains(.option), !event.modifierFlags.contains(.shift), row >= 0 {
+            window?.makeFirstResponder(self)
+            if selectedRowIndexes.contains(row) { deselectRow(row) }
+            else { selectRowIndexes(IndexSet(integer: row), byExtendingSelection: true) }
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    @objc func copy(_ sender: Any?) { actionCoordinator?.model.copySelection() }
+    @objc func paste(_ sender: Any?) { actionCoordinator?.model.pasteItems() }
+    @objc func delete(_ sender: Any?) { actionCoordinator?.model.deleteSelection() }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleCommandDelete(event, deleting: { delete(nil) }) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    func handleCommandDelete(_ event: NSEvent, deleting: () -> Void) -> Bool {
+        if event.type == .keyDown, event.keyCode == 51,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           window?.firstResponder === self,
+           let model = actionCoordinator?.model, model.canInsertFiles, !model.selectedIDs.isEmpty {
+            deleting()
+            return true
+        }
+        return false
+    }
+}
