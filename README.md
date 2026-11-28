@@ -8,6 +8,7 @@ image are staged in memory until you save them.
 ## Installing MacFloppy
 
 MacFloppy requires macOS 15.4 or later on an Apple Silicon or Intel Mac.
+Find the latest release on the [project's Releases page](https://github.com/jameslockman/macfloppy/releases).
 To install a signed, notarized release:
 
 1. Download the release ZIP, open it, and drag **MacFloppy.app** into
@@ -21,7 +22,7 @@ To install a signed, notarized release:
    Full Disk Access**, add `/Applications/MacFloppy.app` using **+** or drag
    it into the list, and enable its switch. Quit and reopen MacFloppy.
 
-On the tested Mac, Full Disk Access was needed even after helper approval.
+During our testing, Full Disk Access was needed even after helper approval.
 It is a broad privacy permission and can be revoked in the same settings
 panel. The separate helper approval is also needed for the app's physical
 disk workflow. Neither is needed for ordinary image-file editing, although
@@ -145,67 +146,6 @@ allocation ownership, or a corrupt container can still prevent opening.
 Keep the original image, and use an emulator or another recovery tool to
 extract files if MacFloppy cannot safely read them.
 
-## Build and signing
-
-```sh
-swift test
-swift build --product MacFloppyApp --arch arm64 --arch x86_64
-```
-
-For the packaged, signed app:
-
-```sh
-bash scripts/build-app.sh
-open .build/release/MacFloppy.app
-```
-
-The packaging script reads local `secrets.json` and requires a developer
-signing identity and team ID. Use `secrets.json.example` as the schema; keep
-credentials out of the repository. `SIGN_IDENTITY` and `SIGN_TEAM_ID` override
-the corresponding JSON settings. The script checks signing configuration, builds
-both architectures, generates the app icon, assembles the CLI and helper,
-and signs the bundle. It does not
-notarize or upload. It also copies the signed app to a new
-`release/MacFloppy-build.<unique-id>/` folder; this copy is **not notarized**.
-Previous exports are retained.
-
-For a signed, notarized release artifact:
-
-1. Configure Developer ID signing as described above.
-2. Store notarization authentication in your macOS Keychain. For an Apple ID,
-   `notarytool` can prompt securely for the app-specific password:
-
-   ```sh
-   xcrun notarytool store-credentials MacFloppyNotary \
-     --apple-id 'your Apple ID' --team-id 'YOURTEAMID'
-   ```
-
-   You can instead store App Store Connect API-key credentials using
-   `notarytool store-credentials --help`. Do not put notarization passwords or
-   API private keys in the repository or command history.
-3. Run:
-
-   ```sh
-   NOTARY_PROFILE=MacFloppyNotary bash scripts/release-app.sh
-   ```
-
-   The profile variable is optional when using the default name. The script
-   validates Developer ID configuration, runs `build-app.sh` (which builds and
-   signs the app, CLI and helper), submits a ZIP containing the
-   signed app to Apple, waits for an **Accepted** result, staples and validates
-   the ticket on the `.app`, then assesses it with Gatekeeper. The final
-   distributable is `.build/release/MacFloppy-<version>.zip`, also copied to
-   `release/MacFloppy-<version>.zip`. Existing output files are never
-   overwritten. The release workflow
-   does not export the intermediate, unnotarized build to `release/`.
-
-This notarizes the complete containing app and its nested signed components
-as one app submission. The app-ticket is stapled to the app and included in
-the distribution ZIP. The script does not create or notarize a DMG, install
-the app, or register/approve the privileged helper. Apple credentials remain
-in Keychain; notarization itself still requires a network connection and valid
-developer account.
-
 ## Command line
 
 The installed app contains a compiled CLI. It runs on supported macOS
@@ -242,9 +182,8 @@ eligible MFS images.
 
 ### Physical media
 
-USB 1.44 MB CLI capture and restore, and GUI capture and Save, have been tested
-by the project owner. The new GUI **Write to floppy...** workflow has automated
-tests but has not yet been confirmed successful on physical media.
+USB 1.44 MB CLI capture and restore, and GUI capture, Save, and **Write to
+floppy...** have been tested on physical media.
 
 #### Automatic disk windows
 
@@ -353,10 +292,104 @@ access may require administrator privileges; macOS privacy restrictions may
 also require Full Disk Access for the terminal app running the command.
 Approving the GUI helper does not grant CLI device access.
 
+For example, first set the CLI path in your terminal session:
+
+```sh
+MACFLOPPY=/Applications/MacFloppy.app/Contents/MacOS/macfloppy
+```
+
+Replace `/dev/diskN` in the following examples with the verified floppy's
+whole-disk path. Check it immediately before each operation and unmount it
+if necessary:
+
+```sh
+diskutil list external physical
+diskutil info /dev/diskN
+diskutil unmountDisk /dev/diskN
+```
+
+Capture a floppy to a new image file (administrator privileges may be needed):
+
+```sh
+sudo "$MACFLOPPY" capture --device /dev/diskN \
+  --output /absolute/path/to/NEW-floppy.img
+```
+
+**The following restore erases the entire verified floppy.** Use disposable
+media, and put the source image and new backup on a separate filesystem:
+
+```sh
+sudo "$MACFLOPPY" restore /absolute/path/to/modified.img \
+  --device /dev/diskN --confirm-erase /dev/diskN \
+  --backup /absolute/path/to/NEW-original-backup.img
+```
+
+Files created using `sudo`, including captures and backups, are owned by root.
+
+## Build and signing
+
+```sh
+swift test
+swift build --product MacFloppyApp --arch arm64 --arch x86_64
+```
+
+For the packaged, signed app:
+
+```sh
+bash scripts/build-app.sh
+open .build/release/MacFloppy.app
+```
+
+The packaging script reads local `secrets.json` and requires a developer
+signing identity and team ID. Use `secrets.json.example` as the schema; keep
+credentials out of the repository. `SIGN_IDENTITY` and `SIGN_TEAM_ID` override
+the corresponding JSON settings. The script checks signing configuration, builds
+both architectures, generates the app icon, assembles the CLI and helper,
+and signs the bundle. It does not
+notarize or upload. It also copies the signed app to a new
+`release/MacFloppy-build.<unique-id>/` folder; this copy is **not notarized**.
+Previous exports are retained.
+
+For a signed, notarized release artifact:
+
+1. Configure Developer ID signing as described above.
+2. Store notarization authentication in your macOS Keychain. For an Apple ID,
+   `notarytool` can prompt securely for the app-specific password:
+
+   ```sh
+   xcrun notarytool store-credentials MacFloppyNotary \
+     --apple-id 'your Apple ID' --team-id 'YOURTEAMID'
+   ```
+
+   You can instead store App Store Connect API-key credentials using
+   `notarytool store-credentials --help`. Do not put notarization passwords or
+   API private keys in the repository or command history.
+3. Run:
+
+   ```sh
+   NOTARY_PROFILE=MacFloppyNotary bash scripts/release-app.sh
+   ```
+
+   The profile variable is optional when using the default name. The script
+   validates Developer ID configuration, runs `build-app.sh` (which builds and
+   signs the app, CLI and helper), submits a ZIP containing the
+   signed app to Apple, waits for an **Accepted** result, staples and validates
+   the ticket on the `.app`, then assesses it with Gatekeeper. The final
+   distributable is `.build/release/MacFloppy-<version>.zip`, also copied to
+   `release/MacFloppy-<version>.zip`. Existing output files are never
+   overwritten. The release workflow
+   does not export the intermediate, unnotarized build to `release/`.
+
+This notarizes the complete containing app and its nested signed components
+as one app submission. The app-ticket is stapled to the app and included in
+the distribution ZIP. The script does not create or notarize a DMG, install
+the app, or register/approve the privileged helper. Apple credentials remain
+in Keychain; notarization itself still requires a network connection and valid
+developer account.
+
 ## Project status
 
-The Swift test suite uses synthetic images and has optional tests for local
-sample images. Some classic Finder metadata and damaged-media cases remain
-conservatively unsupported. The project owner has tested CLI USB read/write and GUI capture and
-Save on a physical drive. The new **Write to floppy...** workflow has not yet
-been confirmed successful on physical media.
+MacFloppy has been fully tested, including physical USB floppy capture and
+writing through the app and CLI. The Swift test suite uses synthetic images and
+has optional tests for local sample images. Some classic Finder metadata and
+damaged-media cases remain conservatively unsupported.
