@@ -1,0 +1,1439 @@
+import SwiftUI
+import AppKit
+import HFSCore
+import FloppyIO
+import UniformTypeIdentifiers
+import ServiceManagement
+
+private struct PreparedImage: Sendable {
+    let volume: HFSVolume
+    let catalog: ImageIconCatalog
+    let image: Data
+    let saved: Data
+    let legacyRepair: Bool
+    let catalogRepair: Bool
+}
+
+private enum PhysicalWriteBackup {
+    case file(URL)
+    case skip
+
+    var url: URL? {
+        if case .file(let url) = self { return url }
+        return nil
+    }
+
+    @MainActor
+    static func choose(response: NSApplication.ModalResponse, filename: String) -> Self? {
+        if response == .alertThirdButtonReturn {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Write without a backup?"
+            alert.informativeText = "The original floppy contents will be lost. A failed write may leave the disk partially written, with no backup to restore. Read checks and write verification still apply."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Write Without Backup")
+            return alert.runModal() == .alertSecondButtonReturn ? .skip : nil
+        }
+        guard response == .alertFirstButtonReturn else { return nil }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = filename
+        panel.message = "Save the original floppy to a NEW backup on your Mac, not on the floppy."
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return .file(url)
+    }
+}
+
+@MainActor
+final class Model: ObservableObject {
+    @Published var volume: HFSVolume?
+    @Published var source: URL?
+    @Published var selection: UInt32? {
+        didSet { selectedIDs = selection.flatMap { $0 == 2 ? nil : $0 }.map { [$0] } ?? [] }
+    }
+    @Published var selectedIDs: Set<UInt32> = []
+    @Published var busy = false
+    @Published var error: String?
+    @Published var status = "Open a raw or Disk Copy 4.2 HFS or 400K/800K MFS image to inspect or export it."
+    @Published var icons: [UInt32: NSImage] = [:]
+    @Published var thumbnailIDs: Set<UInt32> = []
+    @Published var iconDiagnostics: [UInt32: String] = [:]
+    @Published var hasUnsavedChanges = false
+    private var imageData: Data?
+    private var savedImageData: Data?
+    private var requiresSaveAs = false
+    private(set) var documentID = UUID()
+    var physicalAccessFactory: () throws -> any PhysicalFloppyAccess = { try PhysicalFloppyClient() }
+    private(set) var physicalDisk: PhysicalDisk?
+    private var physicalDeviceBeingRead: String?
+    private var removedWhileReading = false
+    struct PhysicalDisk {
+        let device: String
+        let token: String
+        let access: any PhysicalFloppyAccess
+        var present = true
+    }
+    var presentNewImagePanel: (NSSavePanel, @escaping (NSApplication.ModalResponse, URL?) -> Void) -> Void = {
+        panel, completion in panel.begin { response in completion(response, panel.url) }
+    }
+    var confirmCatalogRepair: () -> Bool = {
+        let alert = NSAlert()
+        alert.messageText = "Open a repaired copy in memory?"
+        alert.informativeText = "Damaged catalog leaf offsets can be reconstructed and the resulting image passes structural checks. This cannot verify file contents or recover other damage. Keep the original and test a separate copy. Save As is required."
+        alert.addButton(withTitle: "Open Repaired Copy")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+    var showRecoveryWarnings: ([String]) -> Void = { warnings in
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Opened damaged image read-only"
+        alert.informativeText = "The following items or regions could not be verified and may be hidden. Other file contents are not guaranteed intact. Export accessible files to a separate location; edits and saving are disabled.\n\n" + warnings.joined(separator: "\n")
+        alert.addButton(withTitle: "Continue")
+        alert.runModal()
+    }
+
+    var canSave: Bool {
+        !busy && hasUnsavedChanges && source != nil && !requiresSaveAs
+            && volume?.recoveryWarnings.isEmpty == true && physicalDisk?.present != false
+    }
+
+    var canWriteToFloppy: Bool {
+        !busy && volume?.fileSystem == .hfs && volume?.supportsForkReplacement == true
+            && volume?.cleanlyUnmounted == true && volume?.sectorData.count == MediaIO.floppySize
+            && imageData != nil && !requiresSaveAs
+    }
+
+    func confirmDiscardChanges() -> Bool {
+        guard hasUnsavedChanges else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Discard unsaved image changes?"
+        alert.informativeText = "Use Save or Save As to keep the edits to \(source?.lastPathComponent ?? "this image"). Pending edits have not been saved."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Discard changes")
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    var canInsertFiles: Bool {
+        !busy && ((volume?.cleanlyUnmounted == true && volume?.supportsForkReplacement == true)
+                  || volume?.supportsMFSForkReplacement == true)
+    }
+    var canEditFolders: Bool { canInsertFiles }
+    var canCreateFolders: Bool { canInsertFiles }
+    var canReplaceFork: Bool {
+        !busy && (canInsertFiles || volume?.supportsMFSForkReplacement == true)
+    }
+
+    var insertionDirectory: HFSEntry? {
+        guard let volume else { return nil }
+        let selected = volume.entries.first { $0.id == selection }
+        let id = selected.map { $0.isDirectory ? $0.id : $0.parentID } ?? 2
+        return volume.entries.first { $0.id == id && $0.isDirectory }
+    }
+
+    private func loadIcons(_ catalog: ImageIconCatalog) {
+        icons = [:]
+        thumbnailIDs = catalog.thumbnailIDs
+        iconDiagnostics = catalog.diagnostics
+        for (id, data) in catalog.icons {
+            if let image = NSImage(data: data), image.isValid {
+                icons[id] = image
+            } else {
+                iconDiagnostics[id] = "macOS could not decode the recovered classic icon family."
+            }
+
+        }
+    }
+
+    func applyCopiedImage(_ image: Data, volume: HFSVolume, catalog: ImageIconCatalog, destination: UInt32) {
+        self.volume = volume
+        imageData = image
+        hasUnsavedChanges = true
+        selection = destination
+        loadIcons(catalog)
+        status = "Pasted items in memory. Use Save or Save As to keep the changes."
+    }
+
+    func openImage() {
+        guard !busy else { return }
+        guard confirmDiscardChanges() else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose a raw or Disk Copy 4.2 HFS or 400K/800K MFS image (.img, .image, etc.)."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        openImage(at: url)
+    }
+
+    func openPhysicalDisk(_ device: String) {
+        guard !busy, physicalDisk?.device != device || physicalDisk?.present != true else { return }
+        physicalDeviceBeingRead = device
+        removedWhileReading = false
+        busy = true
+        status = "Reading \(device) into memory..."
+        Task {
+            do {
+                let access = try physicalAccessFactory()
+                let snapshot = try await access.capture(device: device)
+                physicalDisk = PhysicalDisk(device: device, token: snapshot.token, access: access,
+                                            present: !removedWhileReading)
+                physicalDeviceBeingRead = nil
+                busy = false
+                openImage(at: URL(fileURLWithPath: device), capturedImage: snapshot.image)
+            } catch {
+                physicalDeviceBeingRead = nil
+                busy = false
+                self.error = "Could not read \(device): \(error)"
+                status = "Physical floppy read failed. Check helper approval and that the floppy is unmounted."
+            }
+        }
+    }
+
+    func physicalDiskRemoved(_ device: String) {
+        if physicalDeviceBeingRead == device { removedWhileReading = true }
+        guard physicalDisk?.device == device else { return }
+        physicalDisk?.present = false
+        status = "Floppy removed. Contents remain in memory; use Save As to create an image."
+    }
+
+    func openImage(at url: URL, capturedImage: Data? = nil) {
+        guard !busy else { return }
+        if capturedImage == nil { physicalDisk = nil }
+        busy = true
+        status = "Opening \(url.lastPathComponent)..."
+        Task {
+            do {
+                let result = try await Task.detached { () -> PreparedImage in
+                    let image = try capturedImage ?? MediaIO.readImage(url)
+                    let original: HFSVolume
+                    do {
+                        original = try HFSVolume(data: image)
+                    } catch let HFSError.invalid(reason)
+                        where reason == "invalid first record offset" || reason == "invalid leaf record boundaries" {
+                        do {
+                            let repaired = try HFSVolume.repairingCatalogLeafOffsets(in: image)
+                            let volume = try HFSVolume(data: repaired)
+                            return PreparedImage(volume: volume, catalog: ImageIconCatalog(volume: volume),
+                                                 image: repaired, saved: image, legacyRepair: false, catalogRepair: true)
+                        } catch {
+                            throw MediaError.message("""
+                                B-tree record boundaries are damaged. Offset repair refused:
+
+                                \(error)
+
+                                An emulator may mount the disk without checking every catalog record, or tolerate damage until the affected file is accessed. Mounting alone does not establish that all files are intact. MacFloppy validates every file's fork mapping before opening the image and will not guess missing metadata.
+
+                                The original is unchanged. Keep it as-is; try exporting accessible files from the emulator to a new disk, or obtain a clean copy.
+                                """)
+                        }
+                    } catch {
+                        let recovered = try HFSVolume(data: image, recovering: true)
+                        guard !recovered.recoveryWarnings.isEmpty else { throw error }
+                        return PreparedImage(volume: recovered, catalog: ImageIconCatalog(volume: recovered),
+                                             image: image, saved: image, legacyRepair: false, catalogRepair: false)
+                    }
+                    let repaired = try original.repairingLegacyBlankImageMetadata()
+                    let volume = try repaired.map { try HFSVolume(data: $0) } ?? original
+                    return PreparedImage(volume: volume, catalog: ImageIconCatalog(volume: volume),
+                                         image: repaired ?? image, saved: image,
+                                         legacyRepair: repaired != nil, catalogRepair: false)
+                }.value
+                if result.catalogRepair && !confirmCatalogRepair() {
+                    status = "Repair cancelled; the original image is unchanged."
+                    busy = false
+                    return
+                }
+                if !result.volume.recoveryWarnings.isEmpty { showRecoveryWarnings(result.volume.recoveryWarnings) }
+                volume = result.volume
+                source = url
+                selection = nil
+                imageData = result.image
+                savedImageData = result.saved
+                hasUnsavedChanges = result.legacyRepair || result.catalogRepair
+                requiresSaveAs = result.catalogRepair
+                documentID = UUID()
+                loadIcons(result.catalog)
+                status = result.volume.cleanlyUnmounted ? "Opened (\(result.volume.imageFormat.rawValue)): \(url.lastPathComponent). Edits stay in memory until Save or Save As."
+                    : "Warning: not cleanly unmounted. Recovery reads only; writes are refused."
+                if result.volume.fileSystem == .mfs {
+                    status = "Opened MFS (\(result.volume.imageFormat.rawValue)): \(url.lastPathComponent). \(result.volume.supportsMFSForkReplacement ? "Files can be added or deleted; files and Finder folders can be moved or renamed." : "Sector tags present; editing is disabled.")"
+                } else if !result.volume.supportsForkReplacement {
+                    status += " Sector tags present; image edits are disabled to preserve tag metadata."
+                }
+                if result.legacyRepair {
+                    status += " Repaired legacy MacFloppy header metadata in memory. Use Save As to test a repaired copy; the original file is unchanged."
+                }
+                if result.catalogRepair {
+                    status += " Catalog leaf offsets repaired in memory; use Save As to create a separate copy. File contents have not been verified."
+                }
+                if !result.volume.recoveryWarnings.isEmpty {
+                    status = "Damaged image opened read-only; \(result.volume.recoveryWarnings.count) recovery warnings. Some items are hidden; file contents are not verified."
+                }
+                status += " \(icons.count) icon previews."
+                if capturedImage != nil {
+                    status += " Physical snapshot: Save writes to the floppy with a backup; Save As creates an image."
+                }
+                if !iconDiagnostics.isEmpty {
+                    status += " \(iconDiagnostics.count) icon warnings; select a file for details."
+                }
+            } catch {
+                self.error = "Could not open \(url.lastPathComponent): \(error)"
+                status = "Could not open \(url.lastPathComponent)."
+            }
+            busy = false
+        }
+    }
+
+    func createBlankImage(importing urls: [URL] = []) {
+        guard !busy else { return }
+        guard confirmDiscardChanges() else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Untitled.img"
+        panel.message = urls.isEmpty
+            ? "Create a NEW blank, nonbootable disk image. Existing files are never overwritten."
+            : "Create a NEW nonbootable disk image containing the dropped files and folders. Existing files are never overwritten."
+        let nameField = NSTextField(string: "Untitled")
+        nameField.placeholderString = "Volume name"
+        nameField.setAccessibilityLabel("Volume name")
+        nameField.frame = NSRect(x: 0, y: 38, width: 280, height: 24)
+        let capacityPicker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26), pullsDown: false)
+        capacityPicker.addItems(withTitles: ["HFS - 1.44 MB", "HFS - 800K", "MFS - 400K", "MFS - 800K"])
+        capacityPicker.selectItem(at: 0)
+        capacityPicker.setAccessibilityLabel("Image format and capacity")
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 65))
+        accessory.addSubview(nameField)
+        accessory.addSubview(capacityPicker)
+        panel.accessoryView = accessory
+        busy = true
+        presentNewImagePanel(panel) { response, destination in
+            self.busy = false
+            guard response == .OK, let destination else { return }
+            self.createImage(at: destination, name: nameField.stringValue,
+                             format: capacityPicker.indexOfSelectedItem, importing: urls)
+        }
+    }
+
+    func createImage(at destination: URL, name: String, format: Int = 0, importing urls: [URL] = []) {
+        guard !busy else { return }
+        error = nil
+        busy = true
+        status = "Creating and verifying a disk image..."
+        Task {
+            do {
+                let result = try await Task.detached {
+                    var image: Data
+                    switch format {
+                    case 1: image = try HFSVolume.blankFloppyImage(name: name, capacity: .doubleDensity800K)
+                    case 2: image = try HFSVolume.blankMFSImage(name: name, capacity: .singleSided400K)
+                    case 3: image = try HFSVolume.blankMFSImage(name: name, capacity: .doubleSided800K)
+                    default: image = try HFSVolume.blankFloppyImage(name: name)
+                    }
+                    if !urls.isEmpty {
+                        image = try HFSImport.addingItems(urls, to: HFSVolume(data: image))
+                    }
+                    let volume = try HFSVolume(data: image)
+                    try MediaIO.create(image, at: destination)
+                    guard try MediaIO.readImage(destination) == image else {
+                        throw MediaError.message("Saved image read-back failed; inspect the new output before using it.")
+                    }
+                    return (volume: volume, catalog: ImageIconCatalog(volume: volume), image: image)
+                }.value
+                volume = result.volume
+                physicalDisk = nil
+                source = destination
+                selection = 2
+                imageData = result.image
+                savedImageData = result.image
+                hasUnsavedChanges = false
+                requiresSaveAs = false
+                documentID = UUID()
+                loadIcons(result.catalog)
+                status = urls.isEmpty
+                    ? "Created and opened \(destination.lastPathComponent), a blank \(result.volume.fileSystem.rawValue) image."
+                    : "Created and opened \(destination.lastPathComponent) with \(urls.count) dropped items."
+            } catch {
+                self.error = String(describing: error)
+                status = "Image creation failed."
+            }
+            busy = false
+        }
+    }
+
+    func chooseFilesToInsert() {
+        guard canInsertFiles else { return }
+        guard selectedIDs.count <= 1 else {
+            error = "Select one destination folder, or clear the selection to add items at the disk root."
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.treatsFilePackagesAsDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose files or folders to add to \(insertionDirectory?.name ?? "the selected folder"). Changes stay in memory until saved."
+        guard panel.runModal() == .OK else { return }
+        insertFiles(panel.urls)
+    }
+
+    @discardableResult
+    func insertFiles(_ urls: [URL], directoryID: UInt32? = nil) -> Bool {
+        guard canInsertFiles, let volume, !urls.isEmpty else { return false }
+        let targetID = directoryID ?? insertionDirectory?.id
+        guard let directory = volume.entries.first(where: { $0.id == targetID && $0.isDirectory }) else {
+            error = "Choose a destination folder."
+            return false
+        }
+        guard urls.allSatisfy(\.isFileURL) else {
+            error = "Only local files and folders can be imported."
+            return false
+        }
+        busy = true
+        status = "Importing files, folders and Finder metadata and verifying edits in memory..."
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let image = try HFSImport.addingItems(urls, to: volume, directoryID: directory.id)
+                    let copy = try HFSVolume(data: image)
+                    return (volume: copy, catalog: ImageIconCatalog(volume: copy), image: image)
+                }.value
+                self.volume = result.volume
+                imageData = result.image
+                hasUnsavedChanges = true
+                selection = directory.id
+                loadIcons(result.catalog)
+                status = "Added \(urls.count) items to \(directory.name) in memory. Save updates the opened image; Save As creates a copy."
+                if !iconDiagnostics.isEmpty {
+                    status += " \(iconDiagnostics.count) icon warnings; select a file for details."
+                }
+            } catch {
+                self.error = String(describing: error)
+                status = "Insertion failed. Original image and imported source files are unchanged."
+            }
+            busy = false
+        }
+        return true
+    }
+
+    func saveImage(asCopy: Bool = false, to output: URL? = nil) {
+        guard !busy, volume?.recoveryWarnings.isEmpty == true, let imageData, let source, let savedImageData else { return }
+        guard asCopy || !requiresSaveAs else {
+            error = "Use Save As to preserve the original damaged image."
+            return
+        }
+        if !asCopy, physicalDisk != nil {
+            guard canSave, let disk = physicalDisk else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Write changes to \(disk.device)?"
+            alert.informativeText = "This overwrites the entire floppy. A backup is recommended. The disk must still match the original snapshot. Do not remove or swap it during saving."
+            alert.addButton(withTitle: "Choose Backup and Save")
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Skip Backup...")
+            guard let backup = PhysicalWriteBackup.choose(response: alert.runModal(), filename: "Floppy-before-save.img") else { return }
+            savePhysicalDisk(backup: backup.url)
+            return
+        }
+        let destination: URL
+        if asCopy {
+            if let output { destination = output }
+            else {
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = volume?.imageFormat == .diskCopy42 ? "Modified.image" : "Modified.img"
+                panel.message = "Save current contents to a NEW image. Existing files are refused."
+                guard panel.runModal() == .OK, let url = panel.url else { return }
+                destination = url
+            }
+        } else {
+            guard hasUnsavedChanges else { return }
+            let alert = NSAlert()
+            alert.messageText = "Save changes to \(source.lastPathComponent)?"
+            alert.informativeText = "This replaces the opened image with the verified edited contents. Use Save As to preserve the original. Do not modify the image in another app while saving."
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            destination = source
+        }
+        busy = true
+        status = "Saving and verifying image..."
+        Task {
+            do {
+                try await Task.detached {
+                    if asCopy { try HFSImageSave.saveCopy(imageData, to: destination) }
+                    else { try HFSImageSave.save(imageData, to: destination, replacing: savedImageData) }
+                }.value
+                if physicalDisk == nil {
+                    self.source = destination
+                    self.savedImageData = imageData
+                    hasUnsavedChanges = false
+                    requiresSaveAs = false
+                }
+                status = "Saved and verified \(destination.lastPathComponent)."
+            } catch {
+                self.error = String(describing: error)
+                status = "Save failed. Pending edits remain in memory."
+            }
+            busy = false
+        }
+    }
+
+    func savePhysicalDisk(backup: URL?) {
+        guard canSave, let disk = physicalDisk, let imageData, let original = savedImageData else { return }
+        busy = true
+        let backupDescription = backup.map { "Original backup: \($0.path)" } ?? "No backup was created (explicitly skipped)."
+        status = backup == nil ? "Writing and verifying \(disk.device) without a backup..." : "Backing up, writing and verifying \(disk.device)..."
+        Task {
+            do {
+                try await writePhysicalContents(imageData, disk: disk, original: original, backup: backup)
+                savedImageData = imageData
+                hasUnsavedChanges = false
+                status = "Saved and verified \(disk.device). \(backupDescription)"
+            } catch {
+                self.error = "Disk save failed: \(error). \(backupDescription) Pending edits remain in memory."
+                physicalDisk?.present = false
+                status = "Disk save failed. Save an image or reinsert and recapture before trying another disk write."
+            }
+            busy = false
+        }
+    }
+
+    private func writePhysicalContents(_ image: Data, disk: PhysicalDisk, original: Data, backup: URL?) async throws {
+        try await Task.detached {
+            try MediaIO.validateFloppySave(image, original: original)
+            if let backup {
+                try MediaIO.create(original, at: backup)
+                guard try MediaIO.readImage(backup) == original else {
+                    throw MediaError.message("Backup read-back failed. No disk write performed.")
+                }
+            }
+        }.value
+        guard physicalDisk?.present == true, physicalDisk?.token == disk.token else {
+            throw MediaError.message("Floppy removed or snapshot replaced. No disk write performed.")
+        }
+        try await disk.access.save(token: disk.token, image: image)
+    }
+
+    func writeInsertedFloppy(device: String, backup: URL?, stillPresent: @escaping @MainActor () -> Bool,
+                             completion: @escaping @MainActor () -> Void) {
+        guard canWriteToFloppy, let imageData = volume?.sectorData else {
+            error = "Only clean 1.44 MB HFS images without sector tags can be written to a USB floppy."
+            completion()
+            return
+        }
+        busy = true
+        status = backup == nil ? "Writing \(device) without a backup..." : "Reading and backing up \(device)..."
+        Task {
+            var backupVerified = false
+            do {
+                let access = try physicalAccessFactory()
+                guard stillPresent() else { throw MediaError.message("Floppy was removed or replaced. No write performed.") }
+                if let backup {
+                    let snapshot = try await access.capture(device: device)
+                    guard stillPresent() else { throw MediaError.message("Floppy was removed or replaced. No write performed.") }
+                    try await Task.detached {
+                        try MediaIO.validateFloppySave(imageData, original: snapshot.image)
+                        try MediaIO.create(snapshot.image, at: backup)
+                        guard try MediaIO.readImage(backup) == snapshot.image else {
+                            throw MediaError.message("Backup read-back failed. No write performed.")
+                        }
+                    }.value
+                    backupVerified = true
+                    guard stillPresent() else { throw MediaError.message("Floppy was removed or replaced. No write performed.") }
+                    status = "Writing and verifying \(device)..."
+                    try await access.save(token: snapshot.token, image: imageData)
+                } else {
+                    status = "Writing and verifying \(device) without a backup..."
+                    try await access.writeWithoutBackup(device: device, image: imageData)
+                }
+                status = "Wrote and verified \(device). " + (backup.map { "Original backup: \($0.path)" } ?? "No backup was created.")
+            } catch {
+                let backupStatus = backup.map {
+                    backupVerified ? "Verified backup: \($0.path)." : "Backup not verified; check \($0.path)."
+                } ?? "No backup was created."
+                self.error = "Floppy write failed: \(error). \(backupStatus) The source image remains unchanged."
+                status = "Write failed. The floppy may be partially written; inspect it before trying again."
+            }
+            busy = false
+            completion()
+        }
+    }
+
+    func renameItem(_ id: UInt32) {
+        guard canEditFolders, let item = volume?.entries.first(where: { $0.id == id }) else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename \(item.name)"
+        alert.informativeText = "Names must fit \(volume?.fileSystem == .mfs && !item.isDirectory ? 63 : 31) Mac Roman bytes. The change stays in memory until saved."
+        let field = NSTextField(string: item.name)
+        field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        changeItem(id, name: field.stringValue)
+    }
+
+    func chooseMoveDestination(_ id: UInt32) {
+        guard canEditFolders, let volume else { return }
+        let alert = NSAlert()
+        alert.messageText = "Move item to folder"
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 26), pullsDown: false)
+        let folders = volume.entries.filter(\.isDirectory)
+        for folder in folders {
+            var components = [folder.name]
+            var parent = folder.parentID
+            while parent != 1 {
+                guard let ancestor = volume.entries.first(where: { $0.id == parent }) else { break }
+                components.insert(ancestor.name, at: 0)
+                parent = ancestor.parentID
+            }
+            popup.addItem(withTitle: folder.id == 2 ? "\(folder.name) (disk root)" : components.joined(separator: " / "))
+        }
+        popup.addItem(withTitle: "New folder...")
+        alert.accessoryView = popup
+        alert.addButton(withTitle: "Move")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn, popup.indexOfSelectedItem >= 0 else { return }
+        if popup.indexOfSelectedItem == folders.count {
+            createFolder(movingItem: id)
+            return
+        }
+        changeItem(id, parentID: folders[popup.indexOfSelectedItem].id)
+    }
+
+    func createFolder(parentID: UInt32? = nil, movingItem: UInt32? = nil) {
+        guard canCreateFolders, (movingItem == nil || canEditFolders), let volume else { return }
+        let alert = NSAlert()
+        alert.messageText = movingItem == nil ? "New folder" : "Create a folder and move the item into it"
+        alert.informativeText = "Choose a parent folder and a name (up to 31 Mac Roman bytes). Changes stay in memory until saved."
+        let field = NSTextField(string: "New Folder")
+        field.frame = NSRect(x: 0, y: 38, width: 340, height: 24)
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 26), pullsDown: false)
+        let folders = volume.entries.filter(\.isDirectory)
+        for folder in folders {
+            var parts = [folder.name]
+            var ancestor = folder.parentID
+            while ancestor != 1 {
+                guard let parent = volume.entries.first(where: { $0.id == ancestor }) else { break }
+                parts.insert(parent.name, at: 0)
+                ancestor = parent.parentID
+            }
+            popup.addItem(withTitle: folder.id == 2 ? "\(folder.name) (disk root)" : parts.joined(separator: " / "))
+        }
+        if let index = folders.firstIndex(where: { $0.id == (parentID ?? insertionDirectory?.id ?? 2) }) {
+            popup.selectItem(at: index)
+        }
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 65))
+        accessory.addSubview(field)
+        accessory.addSubview(popup)
+        alert.accessoryView = accessory
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn, popup.indexOfSelectedItem >= 0 else { return }
+        let parent = folders[popup.indexOfSelectedItem].id
+        let name = field.stringValue
+        busy = true
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let folderImage = try volume.addingFolder(name: name, to: parent)
+                    let folderVolume = try HFSVolume(data: folderImage)
+                    guard let folder = folderVolume.entries.first(where: { candidate in
+                        candidate.isDirectory && !volume.entries.contains(where: { $0.id == candidate.id })
+                    }) else { throw MediaError.message("New folder missing after creation.") }
+                    let image: Data
+                    if let movingItem {
+                        image = try folderVolume.changingItem(id: movingItem, parentID: folder.id)
+                    } else { image = folderImage }
+                    let copy = try HFSVolume(data: image)
+                    return (image: image, volume: copy, catalog: ImageIconCatalog(volume: copy), folderID: folder.id)
+                }.value
+                self.volume = result.volume
+                imageData = result.image
+                hasUnsavedChanges = true
+                selection = result.folderID
+                loadIcons(result.catalog)
+                status = "Created folder in memory. Use Save or Save As to keep the changes."
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+
+    func changeItem(_ id: UInt32, name: String? = nil, parentID: UInt32? = nil) {
+        guard canInsertFiles, let volume else { return }
+        busy = true
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let image = try volume.changingItem(id: id, name: name, parentID: parentID)
+                    let copy = try HFSVolume(data: image)
+                    return (image: image, volume: copy, catalog: ImageIconCatalog(volume: copy))
+                }.value
+                if result.image != imageData {
+                    self.volume = result.volume
+                    imageData = result.image
+                    hasUnsavedChanges = true
+                    selection = id
+                    loadIcons(result.catalog)
+                    status = "Item updated in memory. Use Save or Save As to keep the changes."
+                }
+
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+
+    func moveItems(_ ids: [UInt32], to destination: UInt32) {
+        guard canEditFolders, let volume, !ids.isEmpty else { return }
+        busy = true
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let selected = Set(ids)
+                    guard selected.count == ids.count, !selected.contains(2) else {
+                        throw MediaError.message("Invalid selection for moving.")
+                    }
+                    var current = volume
+                    var image: Data?
+                    for id in ids {
+                        let item = try volume.entry(id: id)
+                        var parent = item.parentID
+                        var covered = false
+                        while parent != 2 {
+                            if selected.contains(parent) { covered = true; break }
+                            parent = try volume.entry(id: parent).parentID
+                        }
+                        if covered { continue }
+                        let next = try current.changingItem(id: id, parentID: destination)
+                        current = try HFSVolume(data: next)
+                        image = next
+                    }
+                    guard let image else { throw MediaError.message("No items were moved.") }
+                    return (image, current, ImageIconCatalog(volume: current))
+                }.value
+                if result.0 != imageData {
+                    self.volume = result.1
+                    imageData = result.0
+                    hasUnsavedChanges = true
+                    selection = ids.first
+                    selectedIDs = Set(ids)
+                    loadIcons(result.2)
+                    status = "Items moved in memory. Use Save or Save As to keep the changes."
+                }
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+
+    func deleteSelection() {
+        guard canInsertFiles, let volume, !selectedIDs.isEmpty else { return }
+        let ids = selectedIDs.sorted()
+        let items: [HFSEntry]
+        do {
+            items = try ids.map { try volume.entry(id: $0) }
+            guard !ids.contains(2) else { throw MediaError.message("The disk root cannot be deleted.") }
+        } catch {
+            self.error = String(describing: error)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = items.count == 1 ? "Delete \(items[0].name)?" : "Delete \(items.count) selected items?"
+        alert.informativeText = "Selected folders and everything inside them will be deleted, including both file forks. Changes remain in memory until saved."
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        deleteItems(ids)
+    }
+
+    func deleteItems(_ ids: [UInt32]) {
+        guard canInsertFiles, let volume, !ids.isEmpty else { return }
+        busy = true
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let image = try volume.deletingItems(ids: ids)
+                    let copy = try HFSVolume(data: image)
+                    return (image: image, volume: copy, catalog: ImageIconCatalog(volume: copy))
+                }.value
+                self.volume = result.volume
+                imageData = result.image
+                hasUnsavedChanges = true
+                selection = nil
+                loadIcons(result.catalog)
+                status = "Deleted \(ids.count) selected items in memory. Use Save or Save As to keep the change."
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+
+    func receiveImageOpenDrop(_ providers: [NSItemProvider], openImageWindow: @escaping (URL) -> Void) -> Bool {
+        guard !busy, volume == nil, !providers.isEmpty else { return false }
+        guard providers.allSatisfy({
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                && !$0.hasItemConformingToTypeIdentifier(ImageDragPayload.type)
+        }) else {
+            error = "Drop local files, folders, or disk images."
+            return false
+        }
+        error = nil
+        busy = true
+        Task {
+            do {
+                var urls: [URL] = []
+                for provider in providers {
+                    let data = try await dropData(provider, type: UTType.fileURL.identifier)
+                    guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else {
+                        throw MediaError.message("Drop must contain local file URLs.")
+                    }
+                    urls.append(url)
+                }
+                var images: [URL] = []
+                var items: [URL] = []
+                for url in urls {
+                    if ["img", "image", "dsk", "dc42", "dmg"].contains(url.pathExtension.lowercased()),
+                       !(try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory ?? false) {
+                        images.append(url)
+                    } else {
+                        items.append(url)
+                    }
+                }
+                busy = false
+                for url in images { openImageWindow(url) }
+                if !items.isEmpty { createBlankImage(importing: items) }
+            } catch {
+                busy = false
+                self.error = String(describing: error)
+            }
+        }
+        return true
+    }
+
+    func receiveDrop(_ providers: [NSItemProvider], into directoryID: UInt32) -> Bool {
+        guard canInsertFiles, !providers.isEmpty else { return false }
+        let identity = documentID
+        busy = true
+        Task {
+            do {
+                if providers.contains(where: { $0.hasItemConformingToTypeIdentifier(ImageDragPayload.type) }) {
+                    guard providers.allSatisfy({ $0.hasItemConformingToTypeIdentifier(ImageDragPayload.type) }) else {
+                        throw MediaError.message("Cannot mix image items and Finder files in one drop.")
+                    }
+                    var payloads: [ImageDragPayload] = []
+                    var totalBytes = 0
+                    for provider in providers {
+                        let data = try await dropData(provider, type: ImageDragPayload.type)
+                        totalBytes += data.count
+                        guard totalBytes <= 2 * HFSVolume.maximumImageSize else {
+                            throw MediaError.message("Dragged items exceed the supported size.")
+                        }
+                        payloads.append(try ImageDragPayload.decode(data))
+                    }
+                    guard identity == documentID else {
+                        throw MediaError.message("The opened image changed during the drop.")
+                    }
+                    busy = false
+                    try receiveImagePayloads(payloads, into: directoryID)
+                } else {
+                    var urls: [URL] = []
+                    for provider in providers {
+                        let data = try await dropData(provider, type: UTType.fileURL.identifier)
+                        guard let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL else {
+                            throw MediaError.message("Drop must contain local file URLs.")
+                        }
+                        urls.append(url)
+                    }
+                    guard identity == documentID else { throw MediaError.message("Opened image changed during drop.") }
+                    busy = false
+                    insertFiles(urls, directoryID: directoryID)
+                }
+            } catch {
+                busy = false
+                self.error = String(describing: error)
+            }
+        }
+        return true
+    }
+
+    private func dropData(_ provider: NSItemProvider, type: String) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, error in
+                if let error { continuation.resume(throwing: error) }
+                else if let data { continuation.resume(returning: data) }
+                else { continuation.resume(throwing: MediaError.message("Drag item supplied no data.")) }
+            }
+        }
+    }
+
+    func exportFiles() {
+        guard let volume else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = volume.volumeName
+        panel.message = "Choose a NEW folder. Data forks, resource forks, FinderInfo and dates are preserved."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        busy = true
+        Task {
+            do {
+                try await Task.detached { try HFSExport.export(volume, to: url) }.value
+                status = "Exported to \(url.path)"
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+
+    func replaceFork(_ fork: HFSFork) {
+        guard canReplaceFork, let volume, let selection else { return }
+        let input = NSOpenPanel()
+        input.message = volume.fileSystem == .mfs
+            ? "Choose a replacement fork. Changes remain in memory until saved."
+            : "Choose a replacement with EXACTLY the existing fork's byte length."
+        guard input.runModal() == .OK, let replacement = input.url else { return }
+        busy = true
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let bytes = try MediaIO.readFile(replacement)
+                    let image = try volume.replacingFork(id: selection, fork: fork, with: bytes)
+                    let copy = try HFSVolume(data: image)
+                    return (volume: copy, image: image, catalog: ImageIconCatalog(volume: copy))
+                }.value
+                self.volume = result.volume
+                imageData = result.image
+                hasUnsavedChanges = true
+                loadIcons(result.catalog)
+                status = "Replaced fork in memory. Use Save or Save As to keep the changes."
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+}
+
+@MainActor
+final class ApplicationDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+    private var models: [ObjectIdentifier: WeakModel] = [:]
+    private var pendingURLs: [URL] = []
+    private var openImageWindow: ((ImageWindowRequest) -> Void)?
+    private var monitor: FloppyMonitor?
+    private var driveMonitor: FloppyDriveMonitor?
+    @Published private(set) var floppyDriveCount = 0
+    private var pendingDevices: [String] = []
+    @Published private(set) var requestedDevices: Set<String> = []
+    private var deviceGenerations: [String: UUID] = [:]
+    private var preparingFloppyWrite = false
+    @Published var physicalAccessEnabled = false
+    private let deviceService = SMAppService.daemon(plistName: DeviceService.plist)
+
+    static func shouldRegisterPhysicalService(_ status: SMAppService.Status) -> Bool {
+        status == .notRegistered || status == .notFound
+    }
+
+    func enablePhysicalAccess() {
+        do {
+            if Self.shouldRegisterPhysicalService(deviceService.status) { try deviceService.register() }
+            if deviceService.status == .requiresApproval {
+                SMAppService.openSystemSettingsLoginItems()
+            } else if deviceService.status != .enabled {
+                throw MediaError.message("The physical helper is not enabled. Check Login Items & Extensions in System Settings and verify the installed app contains its signed helper.")
+            }
+            try startPhysicalDetection()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Could not enable USB floppy access"
+            alert.informativeText = String(describing: error)
+            alert.runModal()
+        }
+    }
+
+    func disablePhysicalAccess() {
+        guard !models.values.compactMap(\.value).contains(where: \.busy) else {
+            showBusyAlert()
+            return
+        }
+        Task {
+            do {
+                try await deviceService.unregister()
+                monitor?.stop()
+                monitor = nil
+                driveMonitor?.stop()
+                driveMonitor = nil
+                floppyDriveCount = 0
+                pendingDevices.removeAll()
+                requestedDevices.removeAll()
+                deviceGenerations.removeAll()
+                physicalAccessEnabled = false
+                for model in models.values.compactMap(\.value) {
+                    if let device = model.physicalDisk?.device { model.physicalDiskRemoved(device) }
+                }
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Could not disable USB floppy access"
+                alert.informativeText = String(describing: error)
+                alert.runModal()
+            }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        do { try startPhysicalDetection() }
+        catch {
+            let alert = NSAlert()
+            alert.messageText = "USB floppy detection failed"
+            alert.informativeText = String(describing: error)
+            alert.runModal()
+        }
+    }
+
+    private func startPhysicalDetection() throws {
+        guard deviceService.status == .enabled else {
+            monitor?.stop()
+            monitor = nil
+            driveMonitor?.stop()
+            driveMonitor = nil
+            floppyDriveCount = 0
+            for device in requestedDevices {
+                for model in models.values.compactMap(\.value) { model.physicalDiskRemoved(device) }
+            }
+            pendingDevices.removeAll()
+            requestedDevices.removeAll()
+            deviceGenerations.removeAll()
+            physicalAccessEnabled = false
+            return
+        }
+        physicalAccessEnabled = true
+        if driveMonitor == nil {
+            let driveMonitor = FloppyDriveMonitor(changed: { [weak self] count in
+                self?.updateFloppyDriveCount(count)
+            }, failed: { [weak self] message in
+                self?.driveMonitor = nil
+                let alert = NSAlert()
+                alert.messageText = "USB floppy drive detection failed"
+                alert.informativeText = message
+                alert.runModal()
+            })
+            try driveMonitor.start()
+            self.driveMonitor = driveMonitor
+        }
+        guard monitor == nil else { return }
+        let monitor = FloppyMonitor(inserted: { [weak self] device in
+            self?.physicalDiskInserted(device)
+        }, removed: { [weak self] device in
+            self?.physicalDiskRemoved(device)
+        })
+        try monitor.start()
+        self.monitor = monitor
+    }
+
+    func updateFloppyDriveCount(_ count: Int) {
+        guard floppyDriveCount != count else { return }
+        floppyDriveCount = count
+    }
+
+    func physicalDiskInserted(_ device: String) {
+        guard requestedDevices.insert(device).inserted else { return }
+        deviceGenerations[device] = UUID()
+        guard !preparingFloppyWrite else { return }
+        pendingDevices.append(device)
+        flushOpenRequests()
+    }
+
+    func physicalDiskRemoved(_ device: String) {
+        requestedDevices.remove(device)
+        deviceGenerations.removeValue(forKey: device)
+        pendingDevices.removeAll { $0 == device }
+        for model in models.values.compactMap(\.value) { model.physicalDiskRemoved(device) }
+    }
+
+    func beginFloppyWrite() -> Bool {
+        guard physicalAccessEnabled, floppyDriveCount == 1, !preparingFloppyWrite else { return false }
+        preparingFloppyWrite = true
+        pendingDevices.removeAll()
+        return true
+    }
+
+    func endFloppyWrite() { preparingFloppyWrite = false }
+
+    func floppyWriteGeneration(_ device: String) -> UUID? { deviceGenerations[device] }
+
+    func isFloppyWriteTarget(_ device: String, generation: UUID) -> Bool {
+        physicalAccessEnabled && floppyDriveCount == 1 && preparingFloppyWrite && deviceGenerations[device] == generation
+            && requestedDevices.count == 1
+    }
+
+    func writeFocusedImageToFloppy(_ source: Model) {
+        guard source.canWriteToFloppy else {
+            source.error = "Only clean 1.44 MB HFS images without sector tags can be written to a USB floppy."
+            return
+        }
+        guard !models.values.compactMap(\.value).contains(where: \.busy) else {
+            source.error = "Wait for disk operations in other windows to finish."
+            return
+        }
+        guard beginFloppyWrite() else {
+            source.error = "Enable USB floppy access and connect exactly one USB floppy drive before starting."
+            return
+        }
+        source.busy = true
+        var started = false
+        defer { if !started { source.busy = false } }
+        func cancel() { endFloppyWrite() }
+        while !requestedDevices.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Eject the current floppy"
+            alert.informativeText = "Eject and remove the floppy from the USB drive, including any floppy open in another MacFloppy window. Unsaved contents in those windows remain in memory. Click Continue only after removal."
+            alert.addButton(withTitle: "Continue")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() != .alertFirstButtonReturn { cancel(); return }
+        }
+        while requestedDevices.count != 1 {
+            let alert = NSAlert()
+            alert.messageText = "Insert the destination floppy"
+            alert.informativeText = "Insert a 1.44 MB USB floppy into the drive. If macOS offers Initialize, Eject or Ignore, choose Ignore. If mounted, eject it and insert an unmounted disk. Click Continue after insertion."
+            alert.addButton(withTitle: "Continue")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() != .alertFirstButtonReturn { cancel(); return }
+        }
+        guard let device = requestedDevices.first, let generation = floppyWriteGeneration(device) else { cancel(); return }
+        do {
+            try MediaIO.checkFloppyWriteTarget(device)
+        } catch {
+            cancel()
+            source.error = "Cannot use \(device) as the destination: \(error). Eject any mounted volume and reinsert an unmounted floppy. No write was performed."
+            return
+        }
+        guard isFloppyWriteTarget(device, generation: generation) else {
+            cancel()
+            source.error = "The destination floppy changed. Start again; no write was performed."
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Erase \(device) and write \(source.volume?.volumeName ?? "this image")?"
+        alert.informativeText = "All contents of this floppy will be replaced. Choose a backup or explicitly skip it. The disk must remain unmounted; do not remove or swap it during the operation."
+        alert.addButton(withTitle: "Choose Backup and Write")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Skip Backup...")
+        let response = alert.runModal()
+        let backup: URL?
+        if response == .alertThirdButtonReturn {
+            let warning = NSAlert()
+            warning.alertStyle = .warning
+            warning.messageText = "Erase without reading or backing up?"
+            warning.informativeText = "The original contents will not be read, compared, or recoverable. A swapped disk or unexpected contents may not be detected. A failure may leave the floppy partially written. The completed write will be read back."
+            warning.addButton(withTitle: "Cancel")
+            warning.addButton(withTitle: "Erase Without Backup")
+            guard warning.runModal() == .alertSecondButtonReturn else { cancel(); return }
+            backup = nil
+        } else {
+            guard let choice = PhysicalWriteBackup.choose(response: response, filename: "Floppy-before-write.img") else { cancel(); return }
+            backup = choice.url
+        }
+        guard isFloppyWriteTarget(device, generation: generation) else {
+            cancel()
+            source.error = "The destination floppy changed. Start again; no write was performed."
+            return
+        }
+        source.busy = false
+        started = true
+        source.writeInsertedFloppy(device: device, backup: backup, stillPresent: { [weak self] in
+            self?.isFloppyWriteTarget(device, generation: generation) == true
+        }, completion: { [weak self] in self?.endFloppyWrite() })
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        pendingURLs.append(contentsOf: urls)
+        flushOpenRequests()
+    }
+
+    func installOpenHandler(_ handler: @escaping (ImageWindowRequest) -> Void) {
+        openImageWindow = handler
+        flushOpenRequests()
+    }
+
+    private func flushOpenRequests() {
+        guard let openImageWindow else { return }
+        let urls = pendingURLs
+        pendingURLs.removeAll()
+        for url in urls { openImageWindow(ImageWindowRequest(url: url)) }
+        let devices = pendingDevices
+        pendingDevices.removeAll()
+        for device in devices { openImageWindow(ImageWindowRequest(device: device)) }
+    }
+
+    func register(_ model: Model) {
+        models[ObjectIdentifier(model)] = WeakModel(model)
+    }
+
+    func unregister(_ model: Model) {
+        models.removeValue(forKey: ObjectIdentifier(model))
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let openModels = models.values.compactMap(\.value)
+        if openModels.contains(where: \.busy) {
+            showBusyAlert()
+            return .terminateCancel
+        }
+        return openModels.allSatisfy { $0.confirmDiscardChanges() } ? .terminateNow : .terminateCancel
+    }
+}
+
+struct ImageWindowRequest: Codable, Hashable {
+    let id: UUID
+    let url: URL
+    let physicalDevice: String?
+
+    init(url: URL) {
+        id = UUID()
+        self.url = url
+        physicalDevice = nil
+    }
+
+    init(device: String) {
+        id = UUID()
+        url = URL(fileURLWithPath: device)
+        physicalDevice = device
+    }
+}
+
+@MainActor
+private final class WeakModel {
+    weak var value: Model?
+    init(_ value: Model) { self.value = value }
+}
+
+@MainActor
+func showBusyAlert() {
+    let alert = NSAlert()
+    alert.messageText = "Wait for the current operation to finish."
+    alert.addButton(withTitle: "Keep MacFloppy open")
+    alert.runModal()
+}
+
+@main
+struct MacFloppyApp: App {
+    @NSApplicationDelegateAdaptor(ApplicationDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        WindowGroup(id: "image", for: ImageWindowRequest.self) { request in
+            ImageWindow(appDelegate: appDelegate, request: request.wrappedValue)
+        }
+        .commands { ImageCommands() }
+        Window("MacFloppy Help", id: "help") {
+            MacFloppyHelp()
+        }
+    }
+}
+
+private struct MacFloppyHelp: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("MacFloppy Help").font(.largeTitle)
+                section("Images", """
+                    Open a raw HFS or MFS image or an uncompressed Disk Copy 4.2 image. \
+                    Use New blank image to create one, or drop files and folders onto an empty window \
+                    to create a populated image. Dropped image files open in separate windows.
+
+                    Add, drag, copy, paste, rename, move or delete items where the image permits editing. \
+                    Save replaces the opened image after confirmation; Save As creates a new image. \
+                    Damaged recovery images and Disk Copy images with sector tags are read-only.
+                    """)
+                section("USB floppy setup", """
+                    Install the signed, notarized app in Applications. Enable USB floppy access in \
+                    MacFloppy and approve the helper in System Settings > General > Login Items & Extensions.
+
+                    On the tested Mac, physical access also requires adding MacFloppy to System Settings > \
+                    Privacy & Security > Full Disk Access and restarting the app. This is a broad permission; \
+                    ordinary image editing does not require it.
+
+                    Standard USB drives support 1.44 MB MFM disks, not Macintosh 400K/800K GCR disks. \
+                    If macOS offers Initialize, Eject or Ignore, choose Ignore to avoid erasing the disk.
+                    """)
+                section("Reading and writing floppies", """
+                    Inserting a supported floppy opens a snapshot in a new window. Save writes its edits \
+                    back to the disk; Save As creates an image without writing the disk.
+
+                    Write to floppy writes the current window's clean 1.44 MB HFS image to a destination \
+                    floppy. Connect one recognized USB floppy drive; it may be empty. Follow the prompts \
+                    to remove any current disk, insert the destination, confirm the device and choose a backup.
+
+                    Writing erases the entire destination. A backup is recommended. If you explicitly skip \
+                    the backup, the original contents are not read or compared before writing and cannot \
+                    be recovered; a swapped disk or unexpected contents may not be detected. Both options \
+                    read back the completed write. A timeout or connection failure can leave the outcome \
+                    unknown: keep any backup and check the disk before retrying.
+                    """)
+                section("Troubleshooting", """
+                    Write protected: remove the floppy and close its write-protect hole with the sliding tab. \
+                    Do not cover the separate high-density hole. Reinsert the disk and retry.
+
+                    Operation not permitted: check helper approval and Full Disk Access. \
+                    A mounted disk must be unmounted before physical access.
+
+                    After updating the app, disable USB access before replacement and enable it afterward. \
+                    If a helper connection error persists, restart the Mac. Use disposable media when \
+                    testing physical writes.
+                    """)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+        }
+        .frame(minWidth: 520, idealWidth: 650, minHeight: 420, idealHeight: 650)
+    }
+
+    private func section(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline)
+            Text(text)
+        }
+    }
+}
+
+private struct ImageWindow: View {
+    @StateObject private var model = Model()
+    @State private var rootTargeted = false
+    @State private var openedRequest = false
+    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var appDelegate: ApplicationDelegate
+    let request: ImageWindowRequest?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Button("New blank image...") { model.createBlankImage() }
+                    Button("Open image...", action: model.openImage)
+                    Button(appDelegate.physicalAccessEnabled ? "Disable USB floppy access..." : "Enable USB floppy access...") {
+                        if appDelegate.physicalAccessEnabled { appDelegate.disablePhysicalAccess() }
+                        else { appDelegate.enablePhysicalAccess() }
+                    }
+                    Button("Export files...", action: model.exportFiles).disabled(model.volume == nil)
+                    Button("Add files or folders...", action: model.chooseFilesToInsert).disabled(!model.canInsertFiles)
+                    if model.busy { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Text(model.hasUnsavedChanges ? "UNSAVED CHANGES" : "NO PENDING CHANGES").font(.caption).foregroundStyle(.secondary)
+                }
+                ScrollView(.horizontal) {
+                  HStack {
+                    Button("Save") { model.saveImage() }.disabled(!model.canSave)
+                    Button("Save As...") { model.saveImage(asCopy: true) }
+                        .disabled(model.busy || model.volume == nil || model.volume?.recoveryWarnings.isEmpty == false)
+                    Button("Write to floppy...") { appDelegate.writeFocusedImageToFloppy(model) }
+                        .disabled(!model.canWriteToFloppy || !appDelegate.physicalAccessEnabled || appDelegate.floppyDriveCount == 0)
+                    Button("New folder...") { model.createFolder() }.disabled(!model.canCreateFolders)
+                    Button("Copy") { model.copySelection() }.disabled(model.selectedIDs.isEmpty)
+                    Button("Paste") { model.pasteItems() }.disabled(!model.canInsertFiles)
+                    if let id = model.selection, id != 2, model.selectedIDs.count == 1 {
+                        Button("Rename...") { model.renameItem(id) }.disabled(!model.canEditFolders)
+                        Button("Move to folder...") { model.chooseMoveDestination(id) }.disabled(!model.canEditFolders)
+                    }
+                    if !model.selectedIDs.isEmpty {
+                        Button("Delete...") { model.deleteSelection() }.disabled(!model.canInsertFiles)
+                    }
+                  }
+                }
+                .scrollIndicators(.hidden)
+                if let volume = model.volume {
+                    Text(volume.volumeName).font(.title2)
+                    Text("\(volume.totalAllocationBlocks) allocation blocks; \(volume.freeAllocationBlocks) free.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ImageOutline(model: model, volume: volume)
+                } else {
+                    ContentUnavailableView {
+                        VStack(spacing: 12) {
+                            FloppyDiskIcon()
+                                .stroke(style: StrokeStyle(lineWidth: 2.5, lineJoin: .round))
+                                .frame(width: 48, height: 48)
+                                .foregroundStyle(.tertiary)
+                                .accessibilityHidden(true)
+                            Text("Open, edit and create new\nClassic Mac floppy images")
+                                .multilineTextAlignment(.center)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                Text(model.status).font(.callout).textSelection(.enabled)
+                Text("Supported image files use a thumbnail of their data fork; other files use original classic icons when available. Previews do not modify either fork or assign Finder custom icons. Type and creator are original four-character codes.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(20)
+            .contentShape(Rectangle())
+            .background(rootTargeted && !model.busy && (model.volume == nil || model.canInsertFiles)
+                        ? Color.accentColor.opacity(0.08) : Color.clear)
+            .onDrop(of: [ImageDragPayload.type, UTType.fileURL.identifier], isTargeted: $rootTargeted) { providers in
+                if model.volume == nil {
+                    return model.receiveImageOpenDrop(providers) { url in
+                        openWindow(id: "image", value: ImageWindowRequest(url: url))
+                    }
+                }
+                return model.receiveDrop(providers, into: 2)
+            }
+            .frame(minWidth: 1040, maxWidth: .infinity, minHeight: 540, maxHeight: .infinity, alignment: .topLeading)
+            .disabled(model.busy)
+            .background(WindowLifecycle(model: model, appDelegate: appDelegate))
+            .focusedSceneObject(model)
+            .onAppear {
+                appDelegate.installOpenHandler { request in openWindow(id: "image", value: request) }
+                if !openedRequest, let request {
+                    openedRequest = true
+                    if let device = request.physicalDevice { model.openPhysicalDisk(device) }
+                    else { model.openImage(at: request.url) }
+                }
+            }
+            .navigationTitle(model.source?.lastPathComponent ?? "MacFloppy")
+            .alert("MacFloppy", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+                Button("OK") { model.error = nil }
+            } message: { Text(model.error ?? "") }
+    }
+}
+
+private struct FloppyDiskIcon: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: 0.08, y: 0.04))
+        path.addLine(to: CGPoint(x: 0.78, y: 0.04))
+        path.addLine(to: CGPoint(x: 0.96, y: 0.22))
+        path.addLine(to: CGPoint(x: 0.96, y: 0.96))
+        path.addLine(to: CGPoint(x: 0.04, y: 0.96))
+        path.addLine(to: CGPoint(x: 0.04, y: 0.08))
+        path.closeSubpath()
+        path.addRect(CGRect(x: 0.24, y: 0.04, width: 0.46, height: 0.32))
+        path.addRect(CGRect(x: 0.52, y: 0.10, width: 0.10, height: 0.20))
+        path.addRoundedRect(in: CGRect(x: 0.20, y: 0.52, width: 0.60, height: 0.44),
+                            cornerSize: CGSize(width: 0.04, height: 0.04))
+        return path.applying(CGAffineTransform(a: rect.width, b: 0, c: 0, d: rect.height,
+                                              tx: rect.minX, ty: rect.minY))
+    }
+}
+
+private struct ImageCommands: Commands {
+    @FocusedObject private var model: Model?
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New...") { openWindow(id: "image") }.keyboardShortcut("n")
+                Button("New blank image...") { model?.createBlankImage() }
+                    .disabled(model == nil || model?.busy == true)
+                Button("Open image...") { model?.openImage() }.keyboardShortcut("o")
+                    .disabled(model == nil || model?.busy == true)
+            }
+            CommandGroup(after: .newItem) {
+                Button("Add files or folders...") { model?.chooseFilesToInsert() }
+                    .disabled(model?.canInsertFiles != true)
+            }
+            CommandGroup(replacing: .saveItem) {
+                Button("Save") { model?.saveImage() }.keyboardShortcut("s").disabled(model?.canSave != true)
+                Button("Save As...") { model?.saveImage(asCopy: true) }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    .disabled(model == nil || model?.busy == true || model?.volume == nil || model?.volume?.recoveryWarnings.isEmpty == false)
+            }
+            CommandGroup(after: .pasteboard) {
+                Button("Delete...") { model?.deleteSelection() }
+                    .keyboardShortcut(.delete, modifiers: .command)
+                    .disabled(model?.canInsertFiles != true || model?.selectedIDs.isEmpty != false)
+            }
+            CommandGroup(replacing: .help) {
+                Button("MacFloppy Help") { openWindow(id: "help") }
+            }
+    }
+}
+

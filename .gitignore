@@ -30,6 +30,17 @@ playground.xcworkspace
 # .swiftpm
 
 .build/
+/release/
+
+# Local signing configuration and private signing assets
+/secrets.json
+/signing-details.json
+/signing.local.json
+*.provisionprofile
+*.mobileprovision
+*.p12
+*.pfx
+__pycache__/
 
 # CocoaPods
 #
