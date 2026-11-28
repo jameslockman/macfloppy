@@ -23,6 +23,17 @@ struct ImageOutline: NSViewRepresentable {
         outline.registerForDraggedTypes([NSPasteboard.PasteboardType(ImageDragPayload.type), .fileURL])
         outline.setDraggingSourceOperationMask([.move, .copy], forLocal: true)
         outline.setDraggingSourceOperationMask(.copy, forLocal: false)
+        Self.configureColumns(outline)
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.documentView = outline
+        context.coordinator.outline = outline
+        return scroll
+    }
+
+    static func configureColumns(_ outline: NSOutlineView) {
+        outline.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         for (id, title, width) in [("name", "Name", 360.0), ("type", "Type", 70),
                                     ("creator", "Creator", 70), ("id", "ID", 55),
                                     ("parent", "Parent", 55), ("data", "Data bytes", 90),
@@ -31,15 +42,10 @@ struct ImageOutline: NSViewRepresentable {
             column.title = title
             column.width = width
             column.minWidth = id == "name" ? 160 : 45
+            column.resizingMask = id == "name" ? [.autoresizingMask, .userResizingMask] : []
             outline.addTableColumn(column)
             if id == "name" { outline.outlineTableColumn = column }
         }
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
-        scroll.documentView = outline
-        context.coordinator.outline = outline
-        return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
@@ -175,14 +181,21 @@ struct ImageOutline: NSViewRepresentable {
         func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo,
                          proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
             guard model.canInsertFiles else { return [] }
-            let proposed = item as? Node
-            let target = proposed?.entry.isDirectory == true ? proposed : nil
+            let target = folderDropTarget(in: outlineView,
+                                          at: outlineView.convert(info.draggingLocation, from: nil))
             outlineView.setDropItem(target, dropChildIndex: NSOutlineViewDropOnItemIndex)
             let pasteboard = info.draggingPasteboard
             if pasteboard.availableType(from: [NSPasteboard.PasteboardType(ImageDragPayload.type)]) != nil {
                 return model.imageDragOperation(for: pasteboard)
             }
             return pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) ? .copy : []
+        }
+
+        func folderDropTarget(in outlineView: NSOutlineView, at point: NSPoint) -> Node? {
+            let row = outlineView.row(at: point)
+            guard row >= 0, let node = outlineView.item(atRow: row) as? Node,
+                  node.entry.isDirectory else { return nil }
+            return node
         }
 
         func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo,
@@ -202,6 +215,8 @@ struct ImageOutline: NSViewRepresentable {
             for (title, action) in [("New folder...", #selector(newFolder)),
                                     ("Copy", #selector(copyItems)),
                                     ("Paste", #selector(pasteItems)),
+                                    ("Replace data fork...", #selector(replaceDataFork)),
+                                    ("Replace resource fork...", #selector(replaceResourceFork)),
                                     ("Rename...", #selector(renameItem)),
                                     ("Move to folder...", #selector(moveItem)),
                                     ("Delete...", #selector(deleteItem))] {
@@ -209,8 +224,16 @@ struct ImageOutline: NSViewRepresentable {
                 let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
                 item.target = self
                 item.representedObject = node?.entry.id
-                item.isEnabled = title == "Copy" ? !model.busy && !model.selectedIDs.isEmpty
-                    : model.canInsertFiles && (title != "Rename..." && title != "Move to folder..." || model.selectedIDs.count == 1)
+                if title.hasPrefix("Replace ") {
+                    item.isEnabled = model.canReplaceFork && model.selectedIDs.count == 1 && node?.entry.isDirectory == false
+                } else if title == "New folder..." {
+                    item.isEnabled = model.canCreateFolders
+                } else if title == "Rename..." || title == "Move to folder..." {
+                    item.isEnabled = model.canEditFolders && model.selectedIDs.count == 1
+                } else {
+                    item.isEnabled = title == "Copy" ? !model.busy && !model.selectedIDs.isEmpty
+                        : model.canInsertFiles && (title != "Rename..." && title != "Move to folder..." || model.selectedIDs.count == 1)
+                }
                 menu.addItem(item)
             }
 
@@ -218,6 +241,8 @@ struct ImageOutline: NSViewRepresentable {
         }
 
         @objc private func copyItems(_ sender: NSMenuItem) { model.copySelection() }
+        @objc private func replaceDataFork(_ sender: NSMenuItem) { model.replaceFork(.data) }
+        @objc private func replaceResourceFork(_ sender: NSMenuItem) { model.replaceFork(.resource) }
         @objc private func pasteItems(_ sender: NSMenuItem) {
             let entry = (sender.representedObject as? UInt32).flatMap { nodes[$0]?.entry }
             model.pasteItems(into: entry.map { $0.isDirectory ? $0.id : $0.parentID } ?? 2)

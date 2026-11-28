@@ -5,6 +5,233 @@ import HFSCore
 
 final class DragInteractionTests: XCTestCase {
     @MainActor
+    func testEmptyWindowDropOpensImagesAndImportsRemainingItems() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("MacFloppy-Drop-\(UUID()).img")
+        let data = try HFSVolume.blankMFSImage(name: "Dropped")
+        try data.write(to: url, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let secondURL = url.deletingLastPathComponent().appendingPathComponent("Second-\(UUID()).dsk")
+        try data.write(to: secondURL, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: secondURL) }
+        func provider(for url: URL) -> NSItemProvider {
+            let provider = NSItemProvider()
+            provider.registerDataRepresentation(forTypeIdentifier: "public.file-url", visibility: .all) { completion in
+                completion(url.dataRepresentation, nil)
+                return nil
+            }
+            return provider
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MacFloppy-Mixed-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent("Document.txt")
+        try Data("hello".utf8).write(to: fileURL)
+        let destination = directory.appendingPathComponent("Result.img")
+        let model = Model()
+        var prompted = false
+        var requestedImages: [URL] = []
+        model.presentNewImagePanel = { panel, completion in
+            prompted = true
+            let picker = panel.accessoryView?.subviews.compactMap { $0 as? NSPopUpButton }.first
+            XCTAssertEqual(picker?.titleOfSelectedItem, "HFS - 1.44 MB")
+            XCTAssertTrue(panel.message.contains("dropped files"))
+            completion(.OK, destination)
+        }
+        XCTAssertTrue(model.receiveImageOpenDrop([provider(for: url), provider(for: fileURL), provider(for: secondURL)]) {
+            requestedImages.append($0)
+        })
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(prompted)
+        XCTAssertEqual(requestedImages, [url, secondURL])
+        XCTAssertNil(model.error)
+        let volume = try XCTUnwrap(model.volume)
+        XCTAssertNotNil(volume.entries.first { $0.name == "Document.txt" })
+        XCTAssertNil(volume.entries.first { $0.name == url.lastPathComponent })
+        XCTAssertNil(volume.entries.first { $0.name == secondURL.lastPathComponent })
+        XCTAssertEqual(model.source, destination)
+        XCTAssertEqual(try Data(contentsOf: url), data)
+        XCTAssertEqual(try Data(contentsOf: secondURL), data)
+
+        let imagesOnly = Model()
+        prompted = false
+        imagesOnly.presentNewImagePanel = { _, completion in
+            prompted = true
+            completion(.cancel, nil)
+        }
+        requestedImages = []
+        XCTAssertTrue(imagesOnly.receiveImageOpenDrop([provider(for: url), provider(for: secondURL)]) {
+            requestedImages.append($0)
+        })
+        while imagesOnly.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(requestedImages, [url, secondURL])
+        XCTAssertFalse(prompted)
+        XCTAssertNil(imagesOnly.volume)
+    }
+
+    @MainActor
+    func testNewImagePanelReturnsBeforeUserRespondsAndCancellationUnlocksWindow() throws {
+        let model = Model()
+        var respond: ((NSApplication.ModalResponse, URL?) -> Void)?
+        model.presentNewImagePanel = { _, completion in respond = completion }
+        model.createBlankImage(importing: [URL(fileURLWithPath: "/tmp/Document.txt")])
+        XCTAssertTrue(model.busy)
+        XCTAssertNil(model.volume)
+        let completion = try XCTUnwrap(respond)
+        completion(.cancel, nil)
+        XCTAssertFalse(model.busy)
+        XCTAssertNil(model.volume)
+        XCTAssertNil(model.source)
+        XCTAssertNil(model.error)
+    }
+
+    @MainActor
+    func testCreatingImageFromDroppedFilesSavesPopulatedDefaultHFSAndFailsAtomically() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("MacFloppy-NewDrop-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let folder = directory.appendingPathComponent("Folder")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let file = folder.appendingPathComponent("Document")
+        let contents = Data("dropped contents".utf8)
+        try contents.write(to: file)
+        let destination = directory.appendingPathComponent("Created.img")
+        let model = Model()
+        model.createImage(at: destination, name: "Created", importing: [folder])
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        let volume = try XCTUnwrap(model.volume)
+        XCTAssertEqual(volume.fileSystem, .hfs)
+        XCTAssertEqual(volume.sectorData.count, 1_474_560)
+        let entry = try XCTUnwrap(volume.entries.first { $0.name == "Document" })
+        let parent = try volume.entry(id: entry.parentID)
+        XCTAssertEqual(parent.name, "Folder")
+        XCTAssertEqual(try volume.data(for: entry), contents)
+        XCTAssertEqual(try Data(contentsOf: destination), volume.sectorData)
+        XCTAssertFalse(model.hasUnsavedChanges)
+
+        let tooLarge = directory.appendingPathComponent("Too Large")
+        try Data(repeating: 1, count: 1_474_560).write(to: tooLarge)
+        let failedDestination = directory.appendingPathComponent("Failed.img")
+        let failed = Model()
+        failed.createImage(at: failedDestination, name: "Failed", importing: [tooLarge])
+        while failed.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(failed.error)
+        XCTAssertNil(failed.volume)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failedDestination.path))
+        XCTAssertEqual(try Data(contentsOf: file), contents)
+    }
+
+    @MainActor
+    func testFolderDropTargetCoversIconNameAndRemainingColumns() throws {
+        let empty = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Test"))
+        let folderVolume = try HFSVolume(data: empty.addingFolder(name: "Folder"))
+        let volume = try HFSVolume(data: folderVolume.addingFiles([
+            HFSFileToImport(name: "File", dataFork: Data([1]))
+        ]))
+        let model = Model()
+        model.volume = volume
+        let outline = ImageOutlineView(frame: NSRect(x: 0, y: 0, width: 1000, height: 300))
+        ImageOutline.configureColumns(outline)
+        let coordinator = ImageOutline.Coordinator(model: model)
+        coordinator.outline = outline
+        outline.delegate = coordinator
+        outline.dataSource = coordinator
+        coordinator.update(volume: volume)
+        let folder = try XCTUnwrap(coordinator.nodes[16])
+        let row = outline.rect(ofRow: outline.row(forItem: folder))
+        for x in [20.0, 100.0, 600.0] {
+            XCTAssertEqual(coordinator.folderDropTarget(in: outline, at: NSPoint(x: x, y: row.midY))?.entry.id, 16)
+        }
+        let file = try XCTUnwrap(coordinator.nodes[17])
+        let fileRow = outline.rect(ofRow: outline.row(forItem: file))
+        XCTAssertNil(coordinator.folderDropTarget(in: outline, at: NSPoint(x: 20, y: fileRow.midY)))
+        XCTAssertNil(coordinator.folderDropTarget(in: outline, at: NSPoint(x: 20, y: 290)))
+    }
+
+    @MainActor
+    func testOpeningDamagedMFSReportsHiddenFilesAndDisablesEditing() async throws {
+        let empty = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
+        var image = try empty.addingFiles([
+            HFSFileToImport(name: "Bad", dataFork: Data([1])),
+            HFSFileToImport(name: "Good", dataFork: Data([2]))
+        ])
+        image[2048 + 28] = 0xff
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("MacFloppy-Recovery-\(UUID()).img")
+        try image.write(to: url, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let model = Model()
+        var warnings: [String] = []
+        model.showRecoveryWarnings = { warnings = $0 }
+        model.openImage(at: url)
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertTrue(warnings.contains { $0.contains("Bad") })
+        XCTAssertNil(model.volume?.entries.first { $0.name == "Bad" })
+        XCTAssertNotNil(model.volume?.entries.first { $0.name == "Good" })
+        XCTAssertFalse(model.canInsertFiles)
+        XCTAssertFalse(model.canReplaceFork)
+        XCTAssertFalse(model.canSave)
+        XCTAssertEqual(try Data(contentsOf: url), image)
+    }
+
+    @MainActor
+    func testNameColumnAbsorbsWindowWidthChanges() {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 900, height: 300))
+        let outline = ImageOutlineView(frame: scroll.contentView.bounds)
+        outline.autoresizingMask = [.width]
+        scroll.documentView = outline
+        ImageOutline.configureColumns(outline)
+        outline.sizeToFit()
+        let initial = outline.tableColumns.map(\.width)
+        scroll.setFrameSize(NSSize(width: 1200, height: 300))
+        scroll.layoutSubtreeIfNeeded()
+        let expanded = outline.tableColumns.map(\.width)
+        XCTAssertGreaterThan(expanded[0], initial[0])
+        for index in 1..<initial.count { XCTAssertEqual(expanded[index], initial[index], accuracy: 0.1) }
+        scroll.setFrameSize(NSSize(width: 900, height: 300))
+        scroll.layoutSubtreeIfNeeded()
+        for (actual, expected) in zip(outline.tableColumns.map(\.width), initial) {
+            XCTAssertEqual(actual, expected, accuracy: 0.1)
+        }
+    }
+
+    @MainActor
+    func testOpeningMFSImageAllowsCopyButDisablesEditingWhenEnabled() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MACFLOPPY_MFS_SAMPLES"] else {
+            throw XCTSkip("Set MACFLOPPY_MFS_SAMPLES to test opening the Mac Gallery MFS images.")
+        }
+        let url = URL(fileURLWithPath: directory).appendingPathComponent("Mac Gallery Disk 1.img")
+        let original = try Data(contentsOf: url)
+        let model = Model()
+        model.openImage(at: url)
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.volume?.fileSystem, .mfs)
+        XCTAssertTrue(model.status.contains("Files can be added"))
+        XCTAssertFalse(model.status.contains("Sector tags present"))
+        XCTAssertTrue(model.canInsertFiles)
+        XCTAssertTrue(model.canEditFolders)
+        XCTAssertTrue(model.canReplaceFork)
+        XCTAssertFalse(model.canSave)
+        XCTAssertFalse(model.hasUnsavedChanges)
+        let file = try XCTUnwrap(model.volume?.entries.first { $0.name == "Animals" })
+        model.selectedIDs = [file.id]
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("MacFloppy-MFS-\(UUID())"))
+        defer { pasteboard.releaseGlobally() }
+        model.copySelection(to: pasteboard)
+        XCTAssertNil(model.error)
+        let target = Model()
+        target.volume = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Target"))
+        target.pasteItems(from: pasteboard)
+        while target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(target.error)
+        let copy = try XCTUnwrap(target.volume?.entries.first { $0.name == "Animals" })
+        XCTAssertEqual(try target.volume?.data(for: copy), try model.volume?.data(for: file))
+        XCTAssertEqual(copy.finderInfo, file.finderInfo)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    @MainActor
     func testFinderOpenRequestsQueueAndCreateDistinctWindows() throws {
         _ = NSApplication.shared
         let delegate = ApplicationDelegate()
@@ -174,6 +401,53 @@ final class DragInteractionTests: XCTestCase {
     }
 
     @MainActor
+    func testMFSFolderClipboardAndMove() async throws {
+        let blank = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
+        var sourceVolume = try HFSVolume(data: blank.addingFolder(name: "Folder"))
+        let folder = try XCTUnwrap(sourceVolume.entries.first { $0.name == "Folder" })
+        sourceVolume = try HFSVolume(data: sourceVolume.addingFiles([
+            HFSFileToImport(name: "Document", dataFork: Data([1]), resourceFork: Data([2]))
+        ], to: folder.id))
+        let source = Model()
+        source.volume = sourceVolume
+        source.selection = folder.id
+        let target = Model()
+        target.volume = try HFSVolume(data: blank.addingFolder(name: "Target"))
+        let destination = try XCTUnwrap(target.volume?.entries.first { $0.name == "Target" })
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("MacFloppy-MFS-\(UUID())"))
+        defer { pasteboard.releaseGlobally() }
+        source.copySelection(to: pasteboard)
+        target.pasteItems(from: pasteboard, into: destination.id)
+        while target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(target.error)
+        let copy = try XCTUnwrap(target.volume?.entries.first { $0.name == "Folder" })
+        let document = try XCTUnwrap(target.volume?.entries.first { $0.name == "Document" })
+        XCTAssertEqual(copy.parentID, destination.id)
+        XCTAssertEqual(document.parentID, copy.id)
+        XCTAssertEqual(try target.volume?.data(for: document, fork: .resource), Data([2]))
+        target.moveItems([copy.id], to: 2)
+        while target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(target.error)
+        XCTAssertEqual(target.volume?.entries.first { $0.id == copy.id }?.parentID, 2)
+        XCTAssertEqual(source.volume?.sectorData, sourceVolume.sectorData)
+        let dragTarget = Model()
+        dragTarget.volume = blank
+        let payload = ImageDragPayload(documentID: source.documentID, itemID: folder.id,
+                                       copiedItem: try sourceVolume.copiedItems(ids: [folder.id]).first)
+        let dragboard = NSPasteboard(name: NSPasteboard.Name("MacFloppy-MFS-Drag-\(UUID())"))
+        defer { dragboard.releaseGlobally() }
+        dragboard.declareTypes([NSPasteboard.PasteboardType(ImageDragPayload.type)], owner: nil)
+        XCTAssertTrue(dragboard.setData(try JSONEncoder().encode(payload), forType: NSPasteboard.PasteboardType(ImageDragPayload.type)))
+        XCTAssertEqual(dragTarget.imageDragOperation(for: dragboard), .copy)
+        XCTAssertEqual(source.imageDragOperation(for: dragboard), .move)
+        XCTAssertTrue(dragTarget.receivePasteboard(dragboard, into: 2))
+        while dragTarget.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(dragTarget.error)
+        let draggedFolder = try XCTUnwrap(dragTarget.volume?.entries.first { $0.name == "Folder" })
+        XCTAssertEqual(dragTarget.volume?.entries.first { $0.name == "Document" }?.parentID, draggedFolder.id)
+    }
+
+    @MainActor
     func testNativeCrossWindowFolderDropCopiesSnapshotAndDeduplicatesDescendants() async throws {
         _ = NSApplication.shared
         let blank = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Source"))
@@ -325,6 +599,13 @@ final class DragInteractionTests: XCTestCase {
         XCTAssertEqual(model.selectedIDs, [16, 17])
         XCTAssertTrue(try XCTUnwrap(menu.item(withTitle: "Delete...")).isEnabled)
         XCTAssertFalse(try XCTUnwrap(menu.item(withTitle: "Rename...")).isEnabled)
+        XCTAssertFalse(try XCTUnwrap(menu.item(withTitle: "Replace data fork...")).isEnabled)
+        XCTAssertFalse(try XCTUnwrap(menu.item(withTitle: "Replace resource fork...")).isEnabled)
+        outline.selectRowIndexes(IndexSet(integer: outline.row(forItem: try XCTUnwrap(coordinator.nodes[16]))),
+                                 byExtendingSelection: false)
+        let singleMenu = coordinator.menu(for: outline.row(forItem: try XCTUnwrap(coordinator.nodes[16])))
+        XCTAssertTrue(try XCTUnwrap(singleMenu.item(withTitle: "Replace data fork...")).isEnabled)
+        XCTAssertTrue(try XCTUnwrap(singleMenu.item(withTitle: "Replace resource fork...")).isEnabled)
         model.deleteItems([16, 18])
         while model.busy { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertNotNil(model.error)
@@ -482,8 +763,10 @@ final class DragInteractionTests: XCTestCase {
         coordinator.update(volume: volume)
         let folder = try XCTUnwrap(coordinator.nodes[16])
         let menu = coordinator.menu(for: outline.row(forItem: folder))
-        XCTAssertEqual(menu.items.map(\.title), ["New folder...", "Copy", "Paste", "Rename...", "Move to folder...", "Delete..."])
-        XCTAssertTrue(menu.items.allSatisfy(\.isEnabled))
+        XCTAssertEqual(menu.items.map(\.title), ["New folder...", "Copy", "Paste", "Replace data fork...",
+                                                "Replace resource fork...", "Rename...", "Move to folder...", "Delete..."])
+        XCTAssertTrue(menu.items.filter { !$0.title.hasPrefix("Replace ") }.allSatisfy(\.isEnabled))
+        XCTAssertTrue(menu.items.filter { $0.title.hasPrefix("Replace ") }.allSatisfy { !$0.isEnabled })
         XCTAssertEqual(model.selection, folder.entry.id)
         XCTAssertEqual(coordinator.menu(for: -1).items.map(\.title), ["New folder...", "Paste"])
         let cell = try XCTUnwrap(coordinator.outlineView(outline, viewFor: outline.tableColumns.first, item: folder))

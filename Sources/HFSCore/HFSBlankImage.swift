@@ -5,7 +5,49 @@ public enum HFSFloppyCapacity: Int, Sendable {
     case highDensity1440K = 1_474_560
 }
 
+public enum MFSFloppyCapacity: Int, Sendable {
+    case singleSided400K = 409_600
+    case doubleSided800K = 819_200
+}
+
 public extension HFSVolume {
+    /// Creates an empty, nonbootable raw MFS image, not a physical disk.
+    static func blankMFSImage(name: String, createdAt: Date = Date(),
+                              capacity: MFSFloppyCapacity = .singleSided400K) throws -> Data {
+        let name = try HFSName(name)
+        guard name.bytes.count <= 27 else {
+            throw HFSError.unsupported("volume name must be at most 27 Mac Roman bytes")
+        }
+        let timestamp = try insertionTimestamp(createdAt)
+        let sectors = capacity.rawValue / 512
+        let directorySectors = 12
+        let directoryStart = capacity == .singleSided400K ? 4 : 5
+        let allocationStart = directoryStart + directorySectors
+        let blocks = (sectors - allocationStart - 2) / 2
+        guard 1088 + (blocks * 3 + 1) / 2 <= directoryStart * 512 else {
+            throw HFSError.invalid("MFS allocation map overlaps directory")
+        }
+        var image = Data(repeating: 0, count: capacity.rawValue)
+        image.put16(0xd2d7, at: 1024)
+        image.put32(timestamp, at: 1026)
+        image.put16(UInt16(directoryStart), at: 1038)
+        image.put16(UInt16(directorySectors), at: 1040)
+        image.put16(UInt16(blocks), at: 1042)
+        image.put32(1024, at: 1044)
+        image.put32(8192, at: 1048)
+        image.put16(UInt16(allocationStart), at: 1052)
+        image.put32(1, at: 1054)
+        image.put16(UInt16(blocks), at: 1058)
+        image[1060] = UInt8(name.bytes.count)
+        image.replaceSubrange(1061..<(1061 + name.bytes.count), with: name.bytes)
+        let volume = try HFSVolume(data: image)
+        guard volume.fileSystem == .mfs, volume.volumeName == name.value,
+              volume.entries.count == 1, volume.freeAllocationBlocks == blocks else {
+            throw HFSError.invalid("blank MFS image verification failed")
+        }
+        return image
+    }
+
     /// Creates an empty, nonbootable raw classic-HFS image, not a physical disk.
     static func blankFloppyImage(name: String, createdAt: Date = Date(),
                                  capacity: HFSFloppyCapacity = .highDensity1440K) throws -> Data {
@@ -84,6 +126,7 @@ public extension HFSVolume {
 
     /// Repairs only the exact misplaced-clump signature of older MacFloppy blank images.
     func repairingLegacyBlankImageMetadata() throws -> Data? {
+        guard fileSystem == .hfs else { return nil }
         let reader = Binary(bytes: sectorData)
         guard allocationBlockSize == 512, allocationStart == 2048,
               sectorData.prefix(1024).allSatisfy({ $0 == 0 }),

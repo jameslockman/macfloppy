@@ -118,6 +118,7 @@ struct ClassicResourceFork {
     private struct Key: Hashable { let type: UInt32; let id: Int16 }
     private let data: Data
     private var ranges: [Key: Range<Int>] = [:]
+    private var names: [Key: Data] = [:]
 
     init(data: Data) throws {
         self.data = data
@@ -168,10 +169,13 @@ struct ClassicResourceFork {
                 let reference = references + index * 12
                 let id = Int16(bitPattern: try reader.u16(reference))
                 let nameOffset = try reader.u16(reference + 2)
+                var nameData: Data?
                 if nameOffset != 0xffff {
                     let name = names + Int(nameOffset)
                     try inMap(name, 1)
-                    try inMap(name + 1, Int(reader.u8(name)))
+                    let length = Int(try reader.u8(name))
+                    try inMap(name + 1, length)
+                    nameData = try reader.data(name + 1, length)
                 }
                 let offset = Int(try reader.u32(reference + 4) & 0x00ff_ffff)
                 let start = dataStart + offset
@@ -185,6 +189,7 @@ struct ClassicResourceFork {
                 let key = Key(type: type, id: id)
                 guard ranges[key] == nil else { throw HFSError.invalid("duplicate resource ID") }
                 ranges[key] = (start + 4)..<(start + 4 + length)
+                self.names[key] = nameData
             }
         }
     }
@@ -195,6 +200,127 @@ struct ClassicResourceFork {
 
     func ids(type: UInt32) -> [Int16] {
         ranges.keys.filter { $0.type == type }.map(\.id).sorted()
+    }
+
+    func name(type: UInt32, id: Int16) -> Data? {
+        names[Key(type: type, id: id)]
+    }
+
+    func replacingResource(type: UInt32, id: Int16, payload: Data) throws -> Data {
+        guard let range = ranges[Key(type: type, id: id)], range.count == payload.count else {
+            throw HFSError.invalid("resource replacement must preserve its length")
+        }
+        var result = data
+        result.replaceSubrange(range, with: payload)
+        _ = try ClassicResourceFork(data: result)
+        return result
+    }
+
+    func addingResource(type: UInt32, id: Int16, name: Data?, payload: Data,
+                        replacing: Bool = false) throws -> Data {
+        let exists = ranges[Key(type: type, id: id)] != nil
+        guard exists == replacing, (name?.count ?? 0) <= 255 else {
+            throw HFSError.invalid("resource already exists or is missing, or invalid resource name")
+        }
+        let r = Binary(bytes: data)
+        let dataStart = Int(try r.u32(0))
+        let dataLength = Int(try r.u32(8))
+        let mapStart = Int(try r.u32(4))
+        let mapLength = Int(try r.u32(12))
+        let types = mapStart + Int(try r.u16(mapStart + 24))
+        let namesStart = mapStart + Int(try r.u16(mapStart + 26))
+        let typeCount = Int(try r.u16(types)) == 0xffff ? 0 : Int(try r.u16(types)) + 1
+        var groups: [(type: UInt32, references: [Data])] = []
+        for index in 0..<typeCount {
+            let record = types + 2 + index * 8
+            let count = Int(try r.u16(record + 4)) == 0xffff ? 0 : Int(try r.u16(record + 4)) + 1
+            let start = types + Int(try r.u16(record + 6))
+            var refs: [Data] = []
+            for index in 0..<count { refs.append(try r.data(start + index * 12, 12)) }
+            groups.append((try r.u32(record), refs))
+        }
+        var names = try r.data(namesStart, mapStart + mapLength - namesStart)
+        let nameOffset: UInt16
+        if let name {
+            guard names.count < Int(UInt16.max) else { throw HFSError.unsupported("resource name list is full") }
+            nameOffset = UInt16(names.count)
+            names.append(UInt8(name.count))
+            names.append(name)
+        } else { nameOffset = 0xffff }
+        guard dataLength <= 0x00ff_ffff, payload.count <= Int(UInt32.max),
+              groups.count < Int(UInt16.max) else { throw HFSError.unsupported("resource fork is full") }
+        var reference = Data(repeating: 0, count: 12)
+        reference.put16(UInt16(bitPattern: id), at: 0)
+        reference.put16(nameOffset, at: 2)
+        reference.put32(UInt32(dataLength), at: 4)
+        if replacing {
+            guard let index = groups.firstIndex(where: { $0.type == type }),
+                  let ref = groups[index].references.firstIndex(where: {
+                      (try? Binary(bytes: $0).u16(0)) == UInt16(bitPattern: id)
+                  }) else { throw HFSError.invalid("missing resource reference") }
+            reference[4] = groups[index].references[ref][4]
+            groups[index].references[ref] = reference
+        } else if let index = groups.firstIndex(where: { $0.type == type }) {
+            guard groups[index].references.count < Int(UInt16.max) else {
+                throw HFSError.unsupported("resource type is full")
+            }
+            groups[index].references.append(reference)
+        } else { groups.append((type, [reference])) }
+        let refsStart = 2 + groups.count * 8
+        let refsLength = groups.reduce(0) { $0 + $1.references.count * 12 }
+        let namesOffset = 28 + refsStart + refsLength
+        guard namesOffset <= Int(UInt16.max), 28 + refsStart <= Int(UInt16.max),
+              names.count <= Int(UInt16.max) - namesOffset else {
+            throw HFSError.unsupported("resource map is full")
+        }
+        var map = try r.data(mapStart, 28)
+        map.put16(28, at: 24)
+        map.put16(UInt16(namesOffset), at: 26)
+        var typeList = Data(repeating: 0, count: refsStart + refsLength)
+        typeList.put16(UInt16(groups.count - 1), at: 0)
+        var cursor = refsStart
+        for (index, group) in groups.enumerated() {
+            let offset = 2 + index * 8
+            typeList.put32(group.type, at: offset)
+            typeList.put16(group.references.isEmpty ? 0xffff : UInt16(group.references.count - 1), at: offset + 4)
+            typeList.put16(UInt16(cursor), at: offset + 6)
+            for ref in group.references {
+                typeList.replaceSubrange(cursor..<(cursor + 12), with: ref)
+                cursor += 12
+            }
+        }
+        map.append(typeList)
+        map.append(names)
+        var output = try r.data(0, dataStart)
+        output.append(try r.data(dataStart, dataLength))
+        var length = Data(repeating: 0, count: 4)
+        length.put32(UInt32(payload.count), at: 0)
+        output.append(length)
+        output.append(payload)
+        let newMapStart = output.count
+        guard newMapStart <= Int(UInt32.max), map.count <= Int(UInt32.max),
+              dataLength + 4 + payload.count <= Int(UInt32.max) else {
+            throw HFSError.unsupported("resource fork is too large")
+        }
+        output.put32(UInt32(newMapStart), at: 4)
+        output.put32(UInt32(dataLength + 4 + payload.count), at: 8)
+        output.put32(UInt32(map.count), at: 12)
+        map.replaceSubrange(0..<16, with: output.prefix(16))
+        output.append(map)
+        _ = try ClassicResourceFork(data: output)
+        return output
+    }
+
+    static func empty() throws -> ClassicResourceFork {
+        var data = Data(repeating: 0, count: 286)
+        data.put32(256, at: 0)
+        data.put32(256, at: 4)
+        data.put32(30, at: 12)
+        data.replaceSubrange(256..<272, with: data.prefix(16))
+        data.put16(28, at: 280)
+        data.put16(30, at: 282)
+        data.put16(0xffff, at: 284)
+        return try ClassicResourceFork(data: data)
     }
 }
 

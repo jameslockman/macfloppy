@@ -5,6 +5,24 @@ import Darwin
 import FloppyIO
 
 final class HFSCoreTests: XCTestCase {
+    func testRecoveryHidesDamagedHFSFileAndDisablesWrites() throws {
+        var image = Fixture.image()
+        let healthy = try HFSVolume(data: image)
+        let bad = try healthy.entry(id: 16)
+        image.put32(1, at: 3072 + bad.catalogOffset + 30)
+        XCTAssertThrowsError(try HFSVolume(data: image))
+        let volume = try HFSVolume(data: image, recovering: true)
+        XCTAssertThrowsError(try volume.entry(id: 16))
+        XCTAssertTrue(volume.recoveryWarnings.contains { $0.contains("Read Me") })
+        XCTAssertEqual(try volume.data(for: volume.entry(id: 18)), Data("OK".utf8))
+        XCTAssertFalse(volume.supportsForkReplacement)
+        XCTAssertThrowsError(try volume.addingFolder(name: "New"))
+        XCTAssertThrowsError(try volume.replacingFork(id: 18, fork: .data, with: Data("OK".utf8)))
+        var damagedTree = image
+        damagedTree.put32(1, at: 4096)
+        XCTAssertThrowsError(try HFSVolume(data: damagedTree, recovering: true))
+    }
+
     func testDiskCopyImageLoadingAndContainerPreservingEdits() throws {
         let image = Fixture.diskCopyImage()
         XCTAssertEqual(image.count, 1_474_644)
@@ -64,7 +82,7 @@ final class HFSCoreTests: XCTestCase {
             XCTAssertTrue(String(describing: $0).contains("tag checksum"))
         }
         var notHFS = Fixture.image()
-        notHFS.put16(0xd2d7, at: 1024)
+        notHFS.put16(0x1234, at: 1024)
         XCTAssertThrowsError(try HFSVolume(data: Fixture.diskCopyImage(sectors: notHFS))) {
             XCTAssertTrue(String(describing: $0).contains("no classic HFS"))
         }

@@ -5,6 +5,41 @@ enum Fixture {
     static let resourceFork = Data("RESOURCE".utf8)
     static let finderInfo = Data("TEXTttxt".utf8) + Data(repeating: 0, count: 24)
 
+    static func mfsImage() -> Data {
+        var image = Data(repeating: 0, count: 409_600)
+        image.put16(0xd2d7, at: 1024)
+        image.put32(3_800_000_000, at: 1026)
+        image.put32(3_800_000_001, at: 1030)
+        image.put16(1, at: 1036)
+        image.put16(4, at: 1038)
+        image.put16(12, at: 1040)
+        image.put16(391, at: 1042)
+        image.put32(1024, at: 1044)
+        image.put16(16, at: 1052)
+        image.put32(3, at: 1054)
+        image.put16(388, at: 1058)
+        image.putName("MFS Test", at: 1060)
+        // Packed 12-bit links: block 2 -> 4 -> end, block 3 -> end.
+        image.replaceSubrange(1088..<1093, with: [0x00, 0x40, 0x01, 0x00, 0x10])
+        let entry = 2048
+        image[entry] = 0x81
+        image.replaceSubrange((entry + 2)..<(entry + 18), with: finderInfo.prefix(16))
+        image.put32(2, at: entry + 18)
+        image.put16(2, at: entry + 22)
+        image.put32(UInt32(dataFork.count), at: entry + 24)
+        image.put32(2048, at: entry + 28)
+        image.put16(3, at: entry + 32)
+        image.put32(UInt32(resourceFork.count), at: entry + 34)
+        image.put32(1024, at: entry + 38)
+        image.put32(3_800_000_000, at: entry + 42)
+        image.put32(3_800_000_001, at: entry + 46)
+        image.putName("MFS/File", at: entry + 50)
+        image.replaceSubrange(8192..<9216, with: dataFork.prefix(1024))
+        image.replaceSubrange(10240..<(10240 + dataFork.count - 1024), with: dataFork.dropFirst(1024))
+        image.replaceSubrange(9216..<(9216 + resourceFork.count), with: resourceFork)
+        return image
+    }
+
     static func diskCopyImage(sectors: Data? = nil, withTags: Bool = false) -> Data {
         let sectors = sectors ?? image()
         var header = Data(repeating: 0, count: 84)

@@ -6,8 +6,9 @@
     <key>CFBundleName</key><string>MacFloppy</string>
     <key>CFBundleDisplayName</key><string>MacFloppy</string>
     <key>CFBundleExecutable</key><string>MacFloppyApp</string>
+    <key>CFBundleIconFile</key><string>MacFloppy.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleShortVersionString</key><string>1.0.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>15.4</string>
     <key>NSHighResolutionCapable</key><true/>
@@ -45,6 +46,6 @@
             <key>UTTypeConformsTo</key><array><string>public.data</string></array>
         </dict>
     </array>
-    <key>NSHumanReadableCopyright</key><string>Copyright 2026 MacFloppy contributors.</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright 2026 James Lockman Consulting. All rights reserved. This software is provided "as is" without warranty of any kind. It may be used for any purpose, commercial or non-commercial, at the user's own risk. The author is not liable for any damages resulting from the use of this software. It may be redistributed and modified under the terms of the MIT License.</string>
 </dict>
 </plist>

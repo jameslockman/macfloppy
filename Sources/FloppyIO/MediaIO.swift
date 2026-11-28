@@ -53,7 +53,94 @@ public enum MediaIO {
         try create(data, at: output)
     }
 
-    /// Whole-disk restore is the only physical write operation; callers must explicitly confirm the exact device.
+    public static func readFloppy(device: String) throws -> Data {
+        let identity = try DeviceIdentity.inspect(device)
+        let fd = try identity.openDevice(writable: false)
+        defer { close(fd) }
+        let image = try read(fd, count: floppySize)
+        guard try DeviceIdentity.inspect(device) == identity else {
+            throw MediaError.message("Device changed while reading; snapshot refused.")
+        }
+        return image
+    }
+
+    public static func validateFloppySave(_ image: Data, original: Data) throws {
+        guard image.count == floppySize, original.count == floppySize else {
+            throw MediaError.message("Physical saves require exact 1.44 MB raw images.")
+        }
+        let volume = try HFSVolume(data: image)
+        guard volume.fileSystem == .hfs, volume.imageFormat == .raw, volume.cleanlyUnmounted else {
+            throw MediaError.message("Physical saves require a clean raw HFS image.")
+        }
+    }
+
+    public static func saveFloppy(_ image: Data, device: String, original: Data) throws {
+        try validateFloppySave(image, original: original)
+        let identity = try DeviceIdentity.inspect(device)
+        let fd = try identity.openDevice(writable: true)
+        defer { close(fd) }
+        try saveFloppyContents(image, to: fd, replacing: original) {
+            try DeviceIdentity.inspect(device) == identity
+        }
+    }
+
+    public static func writeFloppyWithoutBackup(_ image: Data, device: String) throws {
+        try validateFloppySave(image, original: image)
+        let identity = try DeviceIdentity.inspect(device)
+        guard identity.isFloppyController else {
+            throw MediaError.message("Refused: device is not identified as a USB floppy controller.")
+        }
+        let fd = try identity.openDevice(writable: true)
+        defer { close(fd) }
+        try writeFloppyContentsWithoutBackup(image, to: fd) {
+            try DeviceIdentity.inspect(device) == identity
+        }
+    }
+
+    public static func checkFloppyWriteTarget(_ device: String) throws {
+        let identity = try DeviceIdentity.inspect(device)
+        guard identity.isFloppyController else {
+            throw MediaError.message("Refused: device is not identified as a USB floppy controller.")
+        }
+        guard identity.writable else { throw MediaError.message("Device is write protected.") }
+    }
+
+    static func writeFloppyContentsWithoutBackup(_ image: Data, to fd: Int32,
+                                                recheckIdentity: () throws -> Bool) throws {
+        try validateFloppySave(image, original: image)
+        guard try recheckIdentity() else {
+            throw MediaError.message("Device changed before writing. No write performed.")
+        }
+        do {
+            try write(image, to: fd)
+            guard fsync(fd) == 0 else { throw posix("flush device") }
+            guard try read(fd, count: floppySize) == image else {
+                throw MediaError.message("Device read-back did not match the image.")
+            }
+        } catch {
+            throw MediaError.message("Disk write failed; the floppy may be partially written. No backup was created. \(error)")
+        }
+    }
+
+    static func saveFloppyContents(_ image: Data, to fd: Int32, replacing original: Data,
+                                  recheckIdentity: () throws -> Bool) throws {
+        try validateFloppySave(image, original: original)
+        guard try read(fd, count: floppySize) == original,
+              try recheckIdentity() else {
+            throw MediaError.message("The floppy changed or was replaced. No write performed; save an image instead.")
+        }
+        do {
+            try write(image, to: fd)
+            guard fsync(fd) == 0 else { throw posix("flush device") }
+            guard try read(fd, count: floppySize) == image else {
+                throw MediaError.message("Device read-back did not match the edited image.")
+            }
+        } catch {
+            throw MediaError.message("Disk save failed; the floppy may be partially written. Keep the original backup. \(error)")
+        }
+    }
+
+    /// CLI restore requires explicit device confirmation and a backup before any write.
     public static func restore(image: URL, device: String, confirmation: String, backup: URL) throws {
         guard confirmation == device else {
             throw MediaError.message("--confirm-erase must exactly match the --device path")
@@ -127,6 +214,7 @@ struct DeviceIdentity: Equatable {
     let deviceNumber: dev_t
     let mediaUUID: String?
     let writable: Bool
+    let isFloppyController: Bool
 
     static func inspect(_ path: String) throws -> DeviceIdentity {
         guard path.range(of: #"^/dev/disk[0-9]+$"#, options: .regularExpression) != nil else {
@@ -163,7 +251,9 @@ struct DeviceIdentity: Equatable {
         guard status.st_mode & S_IFMT == S_IFBLK else { throw MediaError.message("Not a block device") }
         return DeviceIdentity(path: path, deviceNumber: status.st_rdev,
                               mediaUUID: info["MediaUUID"] as? String,
-                              writable: info["Writable"] as? Bool == true)
+                              writable: info["Writable"] as? Bool == true,
+                              isFloppyController: (info["MediaName"] as? String)?
+                                .uppercased().contains("FDC") == true)
     }
 
     func openDevice(writable: Bool) throws -> Int32 {

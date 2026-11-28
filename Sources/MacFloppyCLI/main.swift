@@ -4,7 +4,7 @@ import HFSCore
 import FloppyIO
 
 let usage = """
-MacFloppy - classic HFS, read-only by default
+MacFloppy - classic HFS and 400K/800K MFS, read-only by default
   macfloppy inspect IMAGE
   macfloppy list IMAGE
   macfloppy extract IMAGE NEW_DIRECTORY
@@ -13,8 +13,9 @@ MacFloppy - classic HFS, read-only by default
   macfloppy capture --device /dev/diskN --output NEW_IMAGE
   macfloppy restore IMAGE --device /dev/diskN --confirm-erase /dev/diskN --backup NEW_BACKUP
 
-Images may be raw or uncompressed Disk Copy 4.2 classic HFS (not HFS+/partitioned images).
-replace-fork writes a NEW image in the original format, requiring identical fork length.
+Images may be raw or uncompressed Disk Copy 4.2 classic HFS or 400K/800K MFS (not HFS+/partitioned images).
+MFS supports listing, export, and fork replacement with resizing; its displayed IDs are synthetic, not MFS file numbers.
+replace-fork writes a NEW image in the original format; HFS requires identical fork length.
 Disk Copy images with sector tags are read-only. restore accepts RAW images only.
 restore ERASES an unmounted external removable 1.44 MB USB disk, with mandatory backup
 and read-back verification. No device writes occur without the exact confirmation.
@@ -60,15 +61,16 @@ func run(_ arguments: [String]) throws {
     let expected = ["inspect": 2, "list": 2, "extract": 3, "fork": 5, "replace-fork": 6]
     guard let count = expected[command], arguments.count == count else { throw MediaError.message(usage) }
     let volume = try HFSVolume(data: MediaIO.readImage(url(arguments[1])))
-    if !volume.cleanlyUnmounted {
+    if volume.fileSystem == .hfs && !volume.cleanlyUnmounted {
         FileHandle.standardError.write(Data("Warning: volume was not cleanly unmounted; recovery reads only.\n".utf8))
     }
     switch command {
     case "inspect":
-        print("Classic HFS: \(volume.volumeName)")
+        print("\(volume.fileSystem == .hfs ? "Classic HFS" : "MFS"): \(volume.volumeName)")
         print("Image format: \(volume.imageFormat.rawValue)")
         print("\(volume.entries.count - 1) entries; allocation blocks \(volume.totalAllocationBlocks) x \(volume.allocationBlockSize) bytes; \(volume.freeAllocationBlocks) free")
-        print("Cleanly unmounted: \(volume.cleanlyUnmounted)")
+        if volume.fileSystem == .mfs { print("Read-only MFS; clean-unmount status is not available.") }
+        else { print("Cleanly unmounted: \(volume.cleanlyUnmounted)") }
     case "list":
         for entry in volume.entries {
             // JSON escapes control characters and preserves names unambiguously.

@@ -1,6 +1,4 @@
-import copy
 from contextlib import redirect_stdout
-import datetime
 import hashlib
 import importlib.util
 import io
@@ -23,62 +21,6 @@ class SigningTests(unittest.TestCase):
         self.team = "ABCDEFGHIJ"
         self.certificate = b"synthetic certificate; no real identity"
         self.identity = hashlib.sha1(self.certificate).hexdigest().upper()
-        self.now = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
-        self.profile = {
-            "ExpirationDate": datetime.datetime(2027, 1, 1),
-            "Platform": ["OSX"],
-            "TeamIdentifier": [self.team],
-            "ApplicationIdentifierPrefix": ["OLDPREFIX1"],
-            "DeveloperCertificates": [self.certificate],
-            "Entitlements": {
-                signing.FSKIT: True,
-                "com.apple.developer.team-identifier": self.team,
-                "com.apple.application-identifier": "OLDPREFIX1." + signing.EXT_ID,
-            },
-        }
-
-    def entitlements(self, profile=None, identity=None):
-        return signing.profile_entitlements(
-            self.profile if profile is None else profile,
-            self.team, self.identity if identity is None else identity, self.now,
-        )
-
-    def test_profile_generates_minimal_entitlements_with_legacy_prefix(self):
-        self.profile["Entitlements"]["unused-profile-permission"] = True
-        entitlements = self.entitlements()
-        self.assertEqual(entitlements, {
-            signing.FSKIT: True,
-            "com.apple.security.app-sandbox": True,
-            "com.apple.developer.team-identifier": self.team,
-            "com.apple.application-identifier": "OLDPREFIX1." + signing.EXT_ID,
-        })
-
-    def test_rejects_expired_wrong_team_platform_and_certificate(self):
-        for key, value in (
-            ("ExpirationDate", datetime.datetime(2025, 12, 31)),
-            ("TeamIdentifier", ["OTHERTEAM1"]),
-            ("Platform", ["iOS"]),
-            ("DeveloperCertificates", [b"another certificate"]),
-        ):
-            with self.subTest(key=key):
-                profile = copy.deepcopy(self.profile)
-                profile[key] = value
-                with self.assertRaises(signing.SigningError):
-                    self.entitlements(profile)
-
-    def test_rejects_missing_restricted_entitlement_and_wrong_bundle(self):
-        for key, value in (
-            (signing.FSKIT, False),
-            ("com.apple.developer.team-identifier", "OTHERTEAM1"),
-            ("com.apple.application-identifier", "OLDPREFIX1.*"),
-            ("com.apple.application-identifier", "OLDPREFIX1.com.example.other"),
-        ):
-            with self.subTest(key=key, value=value):
-                profile = copy.deepcopy(self.profile)
-                profile["Entitlements"][key] = value
-                with self.assertRaises(signing.SigningError):
-                    self.entitlements(profile)
-
     def test_selects_exact_identity_and_rejects_ambiguity(self):
         output = f'  1) {self.identity} "Developer ID Application: Example"\n'
         self.assertEqual(
@@ -106,33 +48,36 @@ class SigningTests(unittest.TestCase):
             with self.subTest(requested=requested):
                 self.assertEqual(signing.select_identity(requested, output), self.identity)
 
-    def test_powermate_json_ignores_notarization_keys_and_resolves_profile(self):
+    def test_configuration_needs_no_profile_and_ignores_other_keys(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "secrets.json"
             path.write_text(signing.json.dumps({
                 "developer_id_cert": "Developer ID Application: Example",
                 "team_id": self.team,
-                "fskit_profile": "MacFloppyFS.provisionprofile",
+                "fskit_profile": "old-unused-profile.provisionprofile",
                 "apple_id": "unused-placeholder",
                 "app_specific_password": "unused-placeholder",
             }))
-            identity, team, profile = signing.configuration(str(path), {})
+            identity, team = signing.configuration(str(path), {})
             self.assertEqual(identity, "Developer ID Application: Example")
             self.assertEqual(team, self.team)
-            self.assertEqual(profile, (Path(temporary) / "MacFloppyFS.provisionprofile").resolve())
             override = signing.configuration(str(path), {
                 "SIGN_IDENTITY": self.identity,
-                "FSKIT_PROFILE": str(Path(temporary) / "override.provisionprofile"),
+                "SIGN_TEAM_ID": "OTHERTEAM1",
             })
             self.assertEqual(override[0], self.identity)
-            self.assertEqual(override[2].name, "override.provisionprofile")
+            self.assertEqual(override[1], "OTHERTEAM1")
+            path.write_text(signing.json.dumps({
+                "developer_id_cert": "Developer ID Application: Example",
+                "team_id": self.team,
+            }))
+            self.assertEqual(signing.configuration(str(path), {}), (identity, team))
 
     def test_missing_invalid_and_ad_hoc_configuration_fails_without_values(self):
         for environment in (
             {},
-            {"SIGN_IDENTITY": "-", "SIGN_TEAM_ID": self.team, "FSKIT_PROFILE": "x"},
-            {"SIGN_IDENTITY": "PRIVATE-PLACEHOLDER", "SIGN_TEAM_ID": "bad",
-             "FSKIT_PROFILE": "x"},
+            {"SIGN_IDENTITY": "-", "SIGN_TEAM_ID": self.team},
+            {"SIGN_IDENTITY": "PRIVATE-PLACEHOLDER", "SIGN_TEAM_ID": "bad"},
         ):
             with self.subTest(environment=environment):
                 with self.assertRaises(signing.SigningError) as raised:
@@ -149,12 +94,12 @@ class SigningTests(unittest.TestCase):
         with patch.object(signing.subprocess, "run", return_value=result), redirect_stdout(output):
             with self.assertRaises(signing.SigningError) as raised:
                 signing.run("/usr/bin/codesign", "--sign", "PRIVATE-HASH",
-                            "/private/local/MacFloppyFS.appex")
+                            "/private/local/MacFloppy.app")
         message = str(raised.exception)
-        self.assertIn("Signing FSKit extension failed (exit 1)", message)
+        self.assertIn("Signing containing app failed (exit 1)", message)
         self.assertIn("errSecInternalComponent", message)
         self.assertIn("does not distinguish", message)
-        self.assertEqual(output.getvalue(), "Signing FSKit extension...\n")
+        self.assertEqual(output.getvalue(), "Signing containing app...\n")
         for private_value in private_text.split() + ["PRIVATE-STDOUT", "PRIVATE-HASH"]:
             self.assertNotIn(private_value, message + output.getvalue())
 
@@ -184,9 +129,9 @@ class SigningTests(unittest.TestCase):
         for tool, arguments, context in (
             ("/usr/bin/codesign", ("--verify", "MacFloppy.app"), "Verifying containing app"),
             ("/usr/bin/codesign",
-             ("-d", "--extract-certificates=/private/local/certificate", "MacFloppyFS.appex"),
-             "Extracting signing certificate for FSKit extension"),
-            ("/usr/bin/security", ("cms", "-D"), "security"),
+             ("-d", "--extract-certificates=/private/local/certificate", "MacFloppy.app"),
+             "Extracting signing certificate for containing app"),
+            ("/usr/bin/security", ("find-identity",), "security"),
         ):
             with self.subTest(tool=tool):
                 result = SimpleNamespace(returncode=1, stdout=private_value, stderr=private_value)
@@ -200,9 +145,8 @@ class SigningTests(unittest.TestCase):
                 if tool.endswith("codesign"):
                     self.assertIn("raw stderr was withheld", message)
 
-    def test_verification_rejects_wrong_team_certificate_and_entitlements(self):
-        expected = self.entitlements()
-        for mismatch in (None, "team", "certificate", "entitlements", "adhoc"):
+    def test_verification_rejects_wrong_team_certificate_and_adhoc(self):
+        for mismatch in (None, "team", "certificate", "adhoc"):
             with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as temporary:
                 def fake_run(*command):
                     if "--verbose=4" in command:
@@ -220,44 +164,41 @@ class SigningTests(unittest.TestCase):
                         self.assertEqual(command[1], "-d")
                         certificate = b"wrong" if mismatch == "certificate" else self.certificate
                         Path(extraction.split("=", 1)[1] + "0").write_bytes(certificate)
-                    if "--entitlements" in command:
-                        actual = {} if mismatch == "entitlements" else expected
-                        return SimpleNamespace(stdout=signing.plistlib.dumps(actual), stderr=b"")
                     return SimpleNamespace(stdout=b"", stderr=b"")
 
                 with patch.object(signing, "run", side_effect=fake_run):
                     if mismatch is None:
-                        signing.verify(Path("Synthetic.appex"), self.identity, self.team,
-                                       Path(temporary), expected)
+                        signing.verify(Path("Synthetic.app"), self.identity, self.team,
+                                       Path(temporary))
                     else:
                         with self.assertRaises(signing.SigningError):
-                            signing.verify(Path("Synthetic.appex"), self.identity, self.team,
-                                           Path(temporary), expected)
+                            signing.verify(Path("Synthetic.app"), self.identity, self.team,
+                                           Path(temporary))
 
-    def test_nested_signing_embeds_profile_and_signs_inside_out(self):
+    def test_nested_signing_signs_cli_and_helper_before_app(self):
         with tempfile.TemporaryDirectory() as temporary:
             app = Path(temporary) / "MacFloppy.app"
-            extension = app / "Contents/Extensions/MacFloppyFS.appex"
-            for bundle, bundle_id in ((app, signing.APP_ID), (extension, signing.EXT_ID)):
-                (bundle / "Contents").mkdir(parents=True)
-                (bundle / "Contents/Info.plist").write_bytes(
-                    signing.plistlib.dumps({"CFBundleIdentifier": bundle_id})
-                )
-            profile_bytes = b"synthetic profile"
+            (app / "Contents").mkdir(parents=True)
+            (app / "Contents/Info.plist").write_bytes(
+                signing.plistlib.dumps({"CFBundleIdentifier": signing.APP_ID})
+            )
             with patch.object(signing, "run") as runner, patch.object(signing, "verify") as verifier:
-                signing.sign(app, (self.identity, self.team, profile_bytes, self.entitlements()))
+                signing.sign(app, (self.identity, self.team))
                 targets = [call.args[-1] for call in runner.call_args_list if "--sign" in call.args]
                 self.assertEqual(targets, [
-                    str(app / "Contents/MacOS/macfloppy"), str(extension), str(app),
+                    str(app / "Contents/MacOS/macfloppy"),
+                    str(app / "Contents/Library/HelperTools/MacFloppyDeviceHelper"),
+                    str(app),
                 ])
                 self.assertTrue(all(
                     "--timestamp" in call.args and "runtime" in call.args
                     for call in runner.call_args_list if "--sign" in call.args
                 ))
                 self.assertEqual(verifier.call_count, 3)
-            self.assertEqual(
-                (extension / "Contents/embedded.provisionprofile").read_bytes(), profile_bytes
-            )
+                helper_sign = next(call for call in runner.call_args_list
+                                   if "--sign" in call.args and call.args[-1].endswith("MacFloppyDeviceHelper"))
+                self.assertIn("--identifier", helper_sign.args)
+                self.assertIn(signing.APP_ID + ".device-helper", helper_sign.args)
 
 
 if __name__ == "__main__":

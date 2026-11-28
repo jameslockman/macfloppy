@@ -16,7 +16,8 @@ struct DiskImage: Sendable {
     init(data: Data) throws {
         let reader = Binary(bytes: data)
         // A raw HFS boot block can contain arbitrary bytes, including DC42's short magic.
-        if data.count >= 2048, data.count % 512 == 0, try reader.u16(1024) == 0x4244 {
+        if data.count >= 2048, data.count % 512 == 0,
+           try reader.u16(1024) == 0x4244 || reader.u16(1024) == 0xd2d7 {
             format = .raw
             sectors = data
             header = Data()

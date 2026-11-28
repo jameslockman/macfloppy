@@ -1,287 +1,362 @@
 # MacFloppy
 
-A Swift macOS app, command-line utility, and **read-only FSKit filesystem extension**
-for classic Macintosh HFS floppy disks. This is a user-space filesystem, not a
-kernel USB driver. The app and CLI run on macOS 15.4 or later and build as
-Universal 2 binaries (Apple Silicon and Intel).
+MacFloppy is a macOS app and command-line utility for working with classic
+Macintosh floppy disk images. Browse and edit HFS and MFS images, preserve
+classic data and resource forks, and export files to macOS. Changes to an open
+image are staged in memory until you save them.
 
-## What works, and what does not
+## Installing MacFloppy
 
-| Capability | Current implementation |
-| --- | --- |
-| Inspect raw or Disk Copy 4.2 classic-HFS images | Content-based format detection, volume information, catalog hierarchy, Mac Roman names and allocation geometry |
-| Read files | Data and resource forks, including file/catalog extents overflow |
-| Export to macOS | New folder with native resource forks, 32-byte FinderInfo and creation/modification dates |
-| Write an HFS image | Replace an existing data or resource fork with **exactly the same byte length**, saving a new image in the original format; allocation, other forks and Finder metadata are preserved; tagged Disk Copy images are read-only |
-| Capture a physical floppy | Read-only CLI capture of an unmounted, external, removable USB whole disk of exactly 1,474,560 bytes |
-| Write a physical floppy | Explicit whole-image restore command, mandatory original backup and read-back verification; **experimental, not hardware-tested** |
-| Finder mounting | App has Mount read-only / Show mounted disk / Eject controls using the bundled FSKit extension; isolated command-flow tests pass, but **a real OS mount remains unverified** |
-| Create/delete/rename/resize files, format disks, writable Finder mounts | Not implemented; no success-shaped placeholders |
+MacFloppy requires macOS 15.4 or later on an Apple Silicon or Intel Mac.
+To install a signed, notarized release:
 
-**Ordinary USB floppy drives cannot read or write Mac 400K/800K GCR disks.**
-They typically support 1.44 MB MFM disks. A readable USB sector interface is a
-hardware prerequisite; FSKit cannot recover GCR sectors that a drive cannot expose.
-FAT12 PC floppies normally mount using macOS's existing filesystem support.
+1. Download the release ZIP, open it, and drag **MacFloppy.app** into
+   **Applications**.
+2. Double-click **MacFloppy** in Applications to open it. You can work with
+   image files without enabling physical floppy access.
+3. To use a physical USB floppy drive in the app, click **Enable USB floppy
+   access...** and approve the helper in **System Settings > General > Login
+   Items & Extensions** when prompted.
+4. For physical floppy access, open **System Settings > Privacy & Security >
+   Full Disk Access**, add `/Applications/MacFloppy.app` using **+** or drag
+   it into the list, and enable its switch. Quit and reopen MacFloppy.
 
-The app and CLI accept **raw, unpartitioned classic HFS** images (signature `BD`
-at byte 1024) and **uncompressed Disk Copy 4.2/DC42** images, including `.image`
-files. Detection uses file contents, not filename extensions. DC42 adds an
-84-byte header, so a 1.44 MB floppy image in that format is **1,474,644 bytes**,
-not the raw 1,474,560 bytes. DC42 header lengths, disk encoding, and data/tag
-checksums are validated before HFS parsing; unused bytes after the header's
-Pascal name need not be zero. DC42 encodings for 400K, 800K, 720K and 1.44 MB
-sector images are recognized, although their contents must still be classic HFS.
-Opening an existing 400K/800K image does not make GCR physical disks readable
-using an ordinary USB drive.
+On the tested Mac, Full Disk Access was needed even after helper approval.
+It is a broad privacy permission and can be revoked in the same settings
+panel. The separate helper approval is also needed for the app's physical
+disk workflow. Neither is needed for ordinary image-file editing, although
+macOS may request access to protected files or locations.
 
-HFS+, HFS+ wrappers, MFS, compressed archives, UDIF/DMG, DART and other containers,
-and partition maps remain unsupported. Decompress archives or convert other
-containers to raw sectors/DC42 first; renaming a file is not a conversion.
-Maximum raw image size is 32 MiB.
-The uncommon case of an extents-overflow B-tree requiring its own overflow
-extents is explicitly rejected rather than returning partial files.
-Catalog names currently use Mac Roman; other historical script encodings are
-not supported. HFS timestamps are interpreted as seconds since 1904, treated
-as UTC; a disk's original historical local timezone cannot be inferred.
+The installed app also includes a command-line executable; see
+[Command line](#command-line). It does not need Xcode or a Swift toolchain.
+Command-line physical disk access is separate from the app's helper and may
+require administrator privileges and privacy permission for your terminal.
 
-## Build and run
+Choose **Help > MacFloppy Help** in the app for image workflows, USB setup,
+physical-writing precautions and troubleshooting.
 
-Requires Xcode with the macOS 15.4+ FSKit SDK and Swift 6. No third-party packages.
+![MacFloppy's initial window](Images/main-window.png)
+
+## Requirements and hardware
+
+- The packaged app includes a Universal 2 app, CLI, and physical-device helper.
+- To build from source: Xcode with a macOS 15.4-or-later SDK and Swift 6.
+
+**A standard USB floppy drive cannot read or write Macintosh 400K/800K GCR
+floppies.** It generally supports 1.44 MB MFM disks. MacFloppy's support for
+400K and 800K *image files* does not change this hardware limitation. PC FAT12
+floppies generally mount using macOS's own support.
+
+## Supported images
+
+| Image | Open and export | Edit and save | Create |
+| --- | --- | --- | --- |
+| Raw, unpartitioned classic HFS | Yes, up to 32 MiB | Yes, when clean and unlocked | 1.44 MB or 800K |
+| Raw 400K or 800K MFS | Yes | Yes, when unlocked | 400K or 800K |
+| Uncompressed Disk Copy 4.2 (DC42), containing supported HFS or MFS | Yes | Yes, if no sector tags and the filesystem permits edits | No; new images are raw |
+| DC42 with sector tags | Yes | No; tags are preserved by refusing edits | No |
+
+Image contents, not extensions, determine the format when opening. A DC42
+image has an 84-byte header and may contain sector tags; its lengths and
+checksums are validated. HFS+, partitioned images, compressed archives,
+UDIF/DMG, DART and other containers are not supported. Decompress or convert
+such files to raw sectors or DC42 first; renaming them is not conversion.
+
+Names use Mac Roman. HFS dates are interpreted as seconds since 1904 in UTC;
+the original historical local time zone cannot be inferred. Some unusual or
+damaged filesystem structures cannot be opened, including an extents-overflow
+tree that needs its own overflow extents.
+
+## Open and create images
+
+- Choose **Open image...**, or open an image from Finder. Each Finder open
+  request gets a separate window.
+- On the initial empty window, drop one or more files with `.img`, `.image`,
+  `.dsk`, `.dc42`, or `.dmg` extensions to open each in a separate window.
+  The extension selects this drop action; the image's contents are still
+  validated, and unsupported DMG containers report an error.
+- Drop other local files or folders onto the initial window to create an image
+  containing them. In a mixed drop, recognized image filenames open separately;
+  remaining items are offered for the new image.
+- Choose **New blank image...** to create an empty, nonbootable raw image.
+  Select a destination filename, volume name and format. The default is
+  **HFS - 1.44 MB**.
+
+![New image format choices](Images/new-image.png)
+
+New images are written to a new file, never over an existing file. When you drop files onto the window,
+the app imports and validates the items before creating the output, then
+reads the saved image back. If an import fails, the original dropped files are
+unchanged. A read-back failure is reported; inspect any new output before use.
+
+## Browse, edit and export
+
+The list displays folders, names, type and creator codes, IDs, parent IDs, and
+data/resource fork sizes. Its name column expands with the window. Image files
+may show data-fork thumbnails; other items use classic icons when available.
+Previews do not change forks or assign custom Finder icons.
+
+- Use **Add files or folders...**, drag from Finder, or paste Finder files to
+  import them. Select a folder as the destination, or clear the selection to
+  use the disk root. Drop directly onto a folder row to target that folder.
+- Create folders; rename, move, or delete files and folders; and copy and
+  paste items within or between image windows. Dragging within an image moves
+  items; dragging between images copies them. Selected folders include their
+  contents when copied or deleted.
+- Right-click a file to replace its data or resource fork. HFS replacement
+  requires the same logical fork length; MFS replacement can resize the fork
+  if sufficient space is available.
+- **Export files...** exports a volume to a new macOS folder. Drag items to
+  Finder to export individual files or folders. Export and import handle data
+  forks, resource forks, Finder information and dates where supported.
+
+Edits remain in memory. **Save** asks for confirmation before replacing the
+opened image; **Save As...** creates a new file and preserves the original.
+Save verifies the output and refuses to replace an image that changed outside
+the app. Closing or quitting with unsaved edits asks for confirmation. Keep
+separate backups and test important output with your intended emulator or Mac.
+
+Editing is refused for tagged DC42 images, locked volumes or items, and HFS
+volumes not cleanly unmounted. Recovery-mode images are read-only. Depending on
+the operation, insufficient space, catalog limitations, unsupported metadata,
+or name conflicts may also prevent an edit. Untagged DC42 edits retain the
+container and update its data checksum.
+
+MFS is a flat filesystem; Finder folders are represented using metadata in its
+`DeskTop` file. MacFloppy presents and edits those folders, but MFS filenames
+must remain unique across the entire volume. MFS list IDs are synthetic and
+can change after edits; they are not the on-disk file numbers. If a file's
+folder metadata is missing, it appears at the disk root.
+
+## Damaged images
+
+MacFloppy first attempts a strict open. When individual damaged entries can be
+isolated safely, it can open an HFS or MFS image in **read-only recovery**,
+showing warnings for omitted files or regions. You can export or copy accessible
+items, but cannot edit or save the recovered image. Other file contents are
+not guaranteed intact.
+
+![Damaged-image recovery warning](Images/recovery-warning.png)
+
+Some catalog boundary errors may offer a validated in-memory HFS catalog-offset
+repair. If accepted, use **Save As...** to make a separate copy; the repair
+does not verify file contents. More extensive structural damage, ambiguous
+allocation ownership, or a corrupt container can still prevent opening.
+Keep the original image, and use an emulator or another recovery tool to
+extract files if MacFloppy cannot safely read them.
+
+## Build and signing
 
 ```sh
-swift test --build-system native
+swift test
+swift build --product MacFloppyApp --arch arm64 --arch x86_64
+```
+
+For the packaged, signed app:
+
+```sh
 bash scripts/build-app.sh
 open .build/release/MacFloppy.app
-.build/release/MacFloppy.app/Contents/MacOS/macfloppy --help
 ```
 
-The script builds both architectures, queries SwiftPM's output paths rather
-than assuming a build layout, combines slices with `lipo`, bundles the CLI and
-filesystem extension, and verifies code signatures. This follows the designated
-PowerMate project's separate-slice approach without copying credentials or its
-upload/notarization workflow. The native SwiftPM backend is explicitly selected
-to avoid packaging stale outputs when the default backend changes.
+The packaging script reads local `secrets.json` and requires a developer
+signing identity and team ID. Use `secrets.json.example` as the schema; keep
+credentials out of the repository. `SIGN_IDENTITY` and `SIGN_TEAM_ID` override
+the corresponding JSON settings. The script checks signing configuration, builds
+both architectures, generates the app icon, assembles the CLI and helper,
+and signs the bundle. It does not
+notarize or upload. It also copies the signed app to a new
+`release/MacFloppy-build.<unique-id>/` folder; this copy is **not notarized**.
+Previous exports are retained.
 
-Default signing in the existing build script is **ad hoc**, suitable for local
-app/image workflows only. macOS rejects the ad-hoc extension's restricted FSKit
-entitlement even if its extension toggle is enabled and `codesign --verify`
-passes. The observed AMFI error was "The file is adhoc signed but contains
-restricted entitlements"; the subsequent ExtensionKit error 2 was a launch
-failure, not evidence that the toggle was disabled.
-Build with a chosen local identity only when ready:
+For a signed, notarized release artifact:
+
+1. Configure Developer ID signing as described above.
+2. Store notarization authentication in your macOS Keychain. For an Apple ID,
+   `notarytool` can prompt securely for the app-specific password:
+
+   ```sh
+   xcrun notarytool store-credentials MacFloppyNotary \
+     --apple-id 'your Apple ID' --team-id 'YOURTEAMID'
+   ```
+
+   You can instead store App Store Connect API-key credentials using
+   `notarytool store-credentials --help`. Do not put notarization passwords or
+   API private keys in the repository or command history.
+3. Run:
+
+   ```sh
+   NOTARY_PROFILE=MacFloppyNotary bash scripts/release-app.sh
+   ```
+
+   The profile variable is optional when using the default name. The script
+   validates Developer ID configuration, runs `build-app.sh` (which builds and
+   signs the app, CLI and helper), submits a ZIP containing the
+   signed app to Apple, waits for an **Accepted** result, staples and validates
+   the ticket on the `.app`, then assesses it with Gatekeeper. The final
+   distributable is `.build/release/MacFloppy-<version>.zip`, also copied to
+   `release/MacFloppy-<version>.zip`. Existing output files are never
+   overwritten. The release workflow
+   does not export the intermediate, unnotarized build to `release/`.
+
+This notarizes the complete containing app and its nested signed components
+as one app submission. The app-ticket is stapled to the app and included in
+the distribution ZIP. The script does not create or notarize a DMG, install
+the app, or register/approve the privileged helper. Apple credentials remain
+in Keychain; notarization itself still requires a network connection and valid
+developer account.
+
+## Command line
+
+The installed app contains a compiled CLI. It runs on supported macOS
+versions without installing Swift or Xcode; it uses macOS system libraries.
+It is not automatically added to your shell's `PATH`. If the app is installed
+in Applications, use its full path:
 
 ```sh
-SIGN_IDENTITY='your signing identity' bash scripts/build-app.sh
+/Applications/MacFloppy.app/Contents/MacOS/macfloppy --help
 ```
 
-If your signing setup requires an extension provisioning profile, pass its path
-as `FSKIT_PROFILE`. Do not put certificates, secrets or profiles in the repository.
-The script does **not** install, register, enable, notarize, upload or change
-system security settings. See [FSKit setup and API notes](docs/FSKit.md) for the
-extension's actual bundle keys, entitlement requirements and manual mounting.
-The filesystem extension declares `com.apple.security.app-sandbox` and
-`com.apple.developer.fskit.fsmodule`; whether a chosen signing/provisioning setup
-is authorized to run it must still be established on the test Mac.
-
-### Local signing configuration (partial integration)
-
-`scripts/sign-app.py` supports the PowerMate JSON keys `developer_id_cert` and
-`team_id`, plus `fskit_profile` for **this extension's** provisioning profile.
-Apple ID and app-specific-password fields are ignored; it does not notarize or
-upload. Use `secrets.json.example` as the schema for a gitignored local
-`signing-details.json`, or reference an existing JSON without copying it:
+For example, set a variable in your current terminal session and use it to
+inspect, list, export, or replace a fork:
 
 ```sh
-FSKIT_PROFILE=/absolute/path/to/MacFloppyFS.provisionprofile \
-  python3 scripts/sign-app.py --config /absolute/path/to/existing/secrets.json --check
+MACFLOPPY=/Applications/MacFloppy.app/Contents/MacOS/macfloppy
+"$MACFLOPPY" inspect /path/to/disk.img
+"$MACFLOPPY" list /path/to/disk.img
+"$MACFLOPPY" extract /path/to/disk.img /path/to/NEW-folder
+"$MACFLOPPY" fork /path/to/disk.img 16 resource /path/to/NEW-fork
+"$MACFLOPPY" replace-fork /path/to/disk.img 16 data /path/to/replacement /path/to/NEW-image.img
 ```
 
-`--check` does not build or sign. It checks the local code-signing identity,
-profile expiration, macOS platform, team, explicit extension application ID,
-FSKit authorization and included certificate. JSON-relative profile paths are
-relative to that JSON; `FSKIT_PROFILE` paths are relative to the current directory.
-`SIGN_IDENTITY` and `SIGN_TEAM_ID` also override JSON values. With no `--config`,
-the helper uses `SIGNING_CONFIG`, then a local `signing-details.json` or
-`secrets.json`, or requires the environment inputs.
+For development from a source checkout, `swift run macfloppy --help` builds
+and runs the CLI using the Swift toolchain. A local packaged build instead
+places it at `.build/release/MacFloppy.app/Contents/MacOS/macfloppy`.
 
-The helper also implements nested developer signing and post-signature checks,
-but **it is not connected to `build-app.sh`**: runtime permission denied that
-build-script edit. The existing build command does not consume this JSON and
-still defaults to ad-hoc signing. Synthetic helper tests pass; real developer
-signing, provisioning and extension launch remain unverified. A PowerMate
-profile is not a substitute for a profile explicitly authorizing
-`com.jameslockman.MacFloppy.filesystem` with the FSKit entitlement.
-Signing uses Apple's secure timestamp service; it is not a notarization upload.
+`list` emits JSON records; use its IDs for fork operations rather than assuming
+an ID. Export and replacement outputs must not already exist. CLI HFS fork
+replacement requires the original length; MFS can resize. The CLI parses
+strictly rather than using the app's recovery dialog. Its `inspect` command
+currently describes MFS as read-only, although `replace-fork` supports
+eligible MFS images.
 
-The app opens images read-only, lists catalog IDs, exports entire volumes and
-saves same-length fork replacements to new image files. It never writes devices.
-The table is a catalog listing, not a Finder-like writable file manager.
+### Physical media
 
-## Mounting an image in Finder
+USB 1.44 MB CLI capture and restore, and GUI capture and Save, have been tested
+by the project owner. The new GUI **Write to floppy...** workflow has automated
+tests but has not yet been confirmed successful on physical media.
 
-After building the app and enabling its **Classic HFS (read-only)** File System
-Extension in System Settings (see [FSKit setup](docs/FSKit.md)), open a clean
-1.44 MB raw or Disk Copy 4.2 HFS image and click **Mount read-only**.
-The app opens the resulting mounted volume in Finder; **Show mounted disk**
-reopens it. This is a real FSKit mount, not an exported folder presented as a disk.
-It requires macOS to authorize the extension and the mount operation; there is
-no automatic administrator escalation or security-setting change.
+#### Automatic disk windows
 
-The mount flow:
+1. Follow [Installing MacFloppy](#installing-macfloppy) to install the signed,
+   notarized app, enable its helper, and grant Full Disk Access. The helper is
+   not registered until you request it; a `swift run` executable is not a
+   substitute for the installed app.
+2. Insert a 1.44 MB floppy in a USB drive identified as an FDC. Eligible media
+   already present when detection starts are also detected. Each insertion opens
+   a new window and reads an in-memory snapshot. Nonfloppy USB drives, partitions,
+   internal devices, and other capacities are excluded.
+   Opening another empty window does not reread or reopen an already-detected
+   disk. Removing and reinserting it starts a new snapshot.
+3. If macOS offers **Initialize**, **Eject**, or **Ignore**, choose **Ignore**.
+   Do not initialize valuable media. The helper refuses mounted disks; it does
+   not forcibly unmount them. Unsupported filesystems or read errors are reported.
+4. Edit the snapshot using the ordinary file/folder controls.
+5. **Save** confirms a whole-floppy overwrite and recommends a new backup file on
+   your Mac. The backup is saved and verified before writing unless explicitly
+   skipped (see below). The helper compares
+   all original bytes against the current floppy, refuses changed or swapped
+   media, and verifies the completed write by reading it back.
+6. **Save As...** saves the current contents as a new raw image without writing
+   the floppy. The window remains attached to its physical snapshot; exporting
+   an image does not mark outstanding disk changes as saved to the floppy.
+7. **Write to floppy...** writes the current window's clean 1.44 MB HFS
+   sectors, including unsaved edits, from a raw or untagged Disk Copy 4.2 image.
+   Enable USB access and connect exactly one recognized USB floppy drive to
+   start; a disk need not already be inserted. Drive detection currently uses
+   USB product names containing `FDC` or `floppy`. If a disk is present, eject and
+   remove it when prompted. Insert the destination and choose **Ignore** if
+   macOS asks to initialize it.
+   The destination must be an unmounted, writable 1.44 MB USB FDC disk. Its
+   contents are not automatically opened or read while this workflow is active.
+   Confirm the displayed device and choose a backup or explicitly skip it.
+   With a backup, MacFloppy reads and verifies the original sectors in a new
+   file, then compares them to the destination before writing. Without a backup,
+   it does not read or compare the original contents; a disk swap or unexpected
+   data may not be detected. Both options verify the completed write by reading
+   it back. The source image file and its unsaved state are unchanged.
+   MFS, 800K, tagged Disk Copy, and recovered images cannot be written.
+   Remove and reinsert the destination after the operation to open it normally.
 
-1. Saves validated raw sectors to a private, per-mount temporary copy. DC42
-   headers/tags remain untouched in the original; tags are not file xattrs and
-   are not part of the virtual block view.
-2. Uses `hdiutil attach -readonly -nomount -noautofsck` with the raw-image class,
-   then `mount -F -t macfloppy -o rdonly,nodev,nosuid,noexec`. The virtual device
-   is taken from the attachment's property list, never a guessed disk number.
-3. Checks that the resulting filesystem is `macfloppy`, is read-only, and belongs
-   to that exact virtual device. Before reporting success, reads back every
-   file's data fork, every nonempty resource fork, and FinderInfo, comparing them
-   with the image. Missing all-zero FinderInfo is accepted as macOS's equivalent
-   empty representation; nonzero metadata is never silently ignored.
+Both physical **Save** and **Write to floppy...** offer **Skip Backup...**,
+followed by a second confirmation. Backup remains the
+default. Skipping saves no backup file and risks losing the original contents
+if a write fails. Physical **Save** still compares against its existing snapshot;
+**Write to floppy...** without backup cannot compare the original contents.
+Both verify writes by reading them back. Backup creation/verification errors stop
+writing, with no automatic fallback to skipping.
 
-FSKit maps classic resource forks to **`com.apple.ResourceFork`** and the complete
-32-byte Finder record to **`com.apple.FinderInfo`**. Only those meaningful classic
-HFS attributes are exposed; arbitrary modern xattrs and writable named-fork
-editing are not implemented. Finder copies to a destination that supports these
-attributes can preserve them, but the mounted disk itself is always read-only.
-The app's separate same-length fork-replacement feature is not a Finder editor.
+Backups copy the captured sectors byte-for-byte, not just files. A readable
+empty formatted HFS disk and a sector-readable unformatted disk can be backed up.
+If the destination cannot be read, backup fails before writing; skipping backup
+can attempt a write, but cannot repair physical defects and read-back may fail.
 
-Click **Eject** before quitting or opening another image. Eject verifies that the
-virtual disk still belongs to the private snapshot, detaches without force,
-checks that it is gone, then removes only the owned snapshot and empty mount
-directories. If Finder already ejected the volume, Eject just cleans up the
-private snapshot after verifying it is no longer attached. Busy-volume failures
-retain the snapshot and show the error; they never fall back to forced ejection
-or recursive deletion. Mount failures attempt the same ownership-checked cleanup.
-If cleanup cannot be verified, the error shows the retained workspace path;
-do not remove a snapshot while it is attached.
+Removing the floppy leaves its captured contents available for editing and
+image export, but disables disk Save. Reinsertion opens a fresh window; it does
+not reconnect an old snapshot. A helper restart or failure may invalidate its
+snapshot tokens. After a disk-save failure, keep the backup and recapture before
+attempting another write. A timeout means the write outcome is unknown, not that
+it is safe to retry.
 
-Ordinary Quit is blocked during an operation or while an image is tracked as
-mounted. Force-quitting/crashing can leave a virtual disk and temporary copy
-behind; eject that disk normally before removing its specific temporary copy.
-There is no background cleanup daemon. This flow refuses dirty images and
-non-1.44 MB sizes rather than repairing or mounting them unsafely; export remains
-available for recovery and other supported image sizes.
+#### Physical floppy troubleshooting
 
-**Validation limit:** the OS image-attachment operation was denied by the
-execution environment even after scoped approval. The mount/eject controller
-and data/fork/metadata read-back checks have isolated tests, but no real image
-was attached or mounted for this implementation. A registered FSKit module is
-not proof that activation, Finder display, or resource-fork integration works.
+- **Device is write protected:** remove the floppy and slide its write-protect
+  tab to close the small square hole, then reinsert it. Do not cover the
+  separate high-density identification hole. MacFloppy refuses to write while
+  macOS reports the medium as read-only.
+- **Operation not permitted:** check helper approval and Full Disk Access as
+  described above. An enabled helper alone does not grant privacy permission.
+- **Write to floppy... is disabled:** enable USB floppy access, connect a
+  recognized drive, and focus a clean 1.44 MB HFS image without sector tags.
+  Exactly one drive is required to begin the workflow.
+- **Mounted destination:** eject or unmount it before retrying. MacFloppy does
+  not forcibly unmount the device.
 
-## Image workflows
+The app itself stays unprivileged. App and helper verify each other's developer
+signatures; the helper only accepts bounded floppy captures and snapshot-based
+saves or explicitly requested no-backup floppy writes, not arbitrary file
+writes or shell commands. Use **Disable USB floppy
+access...** to unregister the helper, or revoke its approval in System Settings.
+Keep the app installed while the helper is registered. Before replacing the app
+with a new helper build, click **Disable USB floppy access...**, quit MacFloppy,
+replace the app, then reopen it and enable USB access again so ServiceManagement
+registers the updated helper. If a helper connection error persists after
+updating, the previous helper may still be running; restart the Mac and try
+again. A connection error during a write means its outcome may be unknown:
+do not retry until you have checked the floppy and preserved any backup.
 
-```sh
-swift run --build-system native macfloppy inspect /path/to/floppy.img
-swift run --build-system native macfloppy inspect "/path/to/Fonts.image"
-swift run --build-system native macfloppy list /path/to/floppy.img
-swift run --build-system native macfloppy extract /path/to/floppy.img /path/to/NEW-folder
-swift run --build-system native macfloppy fork /path/to/floppy.img 16 resource /path/to/NEW-resource
-swift run --build-system native macfloppy replace-fork /path/to/floppy.img 16 data /path/to/replacement /path/to/NEW-modified.img
-```
+#### Command-line capture and restore
 
-`list` emits one JSON record per catalog entry, with ID, parent ID, name, kind
-and both fork lengths. Use its IDs, not guessed paths, for fork operations.
-`inspect` also identifies the image format. A Disk Copy 4.2 image can be opened,
-listed and exported without manually removing its header.
-Output files/folders must not exist; the utility refuses overwrites. Export is
-staged in a sibling temporary directory and moved into place only after all
-forks and metadata have been copied. It fails explicitly on metadata errors or
-name collisions. Classic `/` in a filename becomes POSIX `:`; `.` and `..`
-become `_.` and `_..` to avoid path traversal.
+The CLI also offers read-only `capture` and an explicitly confirmed whole-disk
+`restore`.
+**Restore erases the entire target** and can leave it partially written if an
+error occurs. Use disposable media and first verify the exact device with
+`diskutil list external physical` and `diskutil info /dev/diskN`.
 
-Writes are intentionally constrained: cleanly-unmounted, unlocked images only;
-the replacement must have the same logical size. Before modifying a copy,
-the writer checks all allocated extents for overlap, verifies the volume bitmap
-and free-block count, and verifies the resulting image by reading the fork back.
-It updates the file/volume modification time and volume write count.
-For untagged DC42 input, the new image retains the original 84-byte header with
-an updated data checksum. DC42 images with sector tags can be read/exported, but
-edits are refused rather than silently discarding tags or leaving stale sector
-metadata. The app disables its replacement buttons for such images.
-This is **not** a general-purpose HFS allocator or filesystem repair tool.
-Dirty media may be read for recovery but cannot be modified.
+The commands accept only an unmounted external removable USB whole disk of
+exactly 1,474,560 bytes. Restore requires a clean 1.44 MB raw HFS image, an
+exact device-path confirmation, and a new backup on a separate filesystem; it
+backs up first and verifies the write by reading it back. They do not
+automatically unmount or escalate privileges. Run `"$MACFLOPPY" --help` for the
+syntax and exercise device-specific caution; never guess a disk number. Device
+access may require administrator privileges; macOS privacy restrictions may
+also require Full Disk Access for the terminal app running the command.
+Approving the GUI helper does not grant CLI device access.
 
-## Physical media: identify first, never guess a device
+## Project status
 
-No hardware test or physical write has been performed by this implementation.
-Make an image first and work on that image. Use disposable media for later
-restore testing. Check the disk identity immediately before every operation:
-
-```sh
-diskutil list external physical
-diskutil info /dev/diskN
-diskutil unmountDisk /dev/diskN
-```
-
-Replace `/dev/diskN` with the **verified floppy drive's whole-disk path**.
-The CLI refuses internal devices, non-USB devices, non-removable media, other
-capacities, partitions, raw aliases and symlinks. It also refuses mounted
-partitions. A locked/unreadable device is an explicit error.
-
-Read-only capture (device access may require administrator privileges):
-
-```sh
-sudo .build/release/MacFloppy.app/Contents/MacOS/macfloppy capture \
-  --device /dev/diskN --output /absolute/path/to/NEW-floppy.img
-```
-
-Capture does not require HFS, so an unreadable filesystem can still be backed up
-as raw sectors. Short reads or I/O errors fail rather than padding missing data.
-Inspect captured images as your normal user; files made with `sudo` are root-owned.
-
-**The following command erases the entire verified floppy.** Do not run it on
-valuable media or without a device-specific decision. Both source image and
-backup paths must be on a separate, reliable filesystem, not the target disk:
-
-```sh
-sudo .build/release/MacFloppy.app/Contents/MacOS/macfloppy restore /absolute/path/to/modified.img \
-  --device /dev/diskN --confirm-erase /dev/diskN --backup /absolute/path/to/NEW-original-backup.img
-```
-
-Restore accepts only an exact 1.44 MB **raw** clean classic-HFS image, not a DC42
-file. Container decoding for app/CLI reads does not relax physical-write guards.
-It opens the device
-with an exclusive advisory lock, saves and flushes a non-overwriting backup,
-rechecks public device identity and original bytes, then writes, flushes and
-compares every byte. It does not automatically unmount, escalate privileges,
-format, retry or silently roll back. The lock is advisory, **not a guarantee
-against another privileged process or physical media removal**. Do not mount,
-swap or unplug the disk during the operation. Failure after writing begins can
-leave a partially written disk; the error identifies the original backup.
-Read-back verification does not guarantee archival durability of aging media.
-
-## Validation and next hardware milestone
-
-The focused XCTest suite generates its own synthetic 1.44 MB HFS fixture:
-multiple leaf nodes, nested folders, fragmented data fork with overflow extents,
-a resource fork, Mac Roman names and Finder type/creator metadata.
-It covers malformed geometry/trees, unsafe-write refusal, byte-level write
-scope, native fork/metadata export, non-overwrite/symlink guards and CLI
-inspection/extraction/replacement.
-DC42 regression cases cover the 84-byte-header loading failure, header/checksum
-validation, tagged-image reads and write refusal, container-preserving edits,
-CLI export, and rejection of DC42 input by physical restore before device access.
-Mount-controller tests use injected command responses, not real devices:
-read-only arguments, raw snapshot creation from DC42, rollback, malformed
-attachment output, device-identity changes, busy ejects and Finder-side ejects.
-The mounted-content verifier is separately tested against native exported forks,
-including rejection of missing resource forks and nonzero Finder metadata.
-FSKit callback signatures and both architecture builds are verified, but FSKit
-callbacks, system activation and mounted-volume behavior do not yet have runtime
-test coverage.
-
-Before considering Finder mounting or physical writes supported in production,
-enable/sign the extension using the documented developer setup, test a disposable
-USB 1.44 MB HFS disk, compare image/fork hashes before and after reads, and test
-resource forks and Finder metadata through the mounted volume. New-file
-allocation and writable FSKit operations are separate future work.
-
-## Integrating this isolated checkout
-
-All source files live in this worktree's feature branch, not in the user's primary
-checkout. After reviewing and committing changes here, integrate that branch into
-the primary checkout with a normal Git merge, or continue building directly here.
-No push or pull request is part of this setup.
+The Swift test suite uses synthetic images and has optional tests for local
+sample images. Some classic Finder metadata and damaged-media cases remain
+conservatively unsupported. The project owner has tested CLI USB read/write and GUI capture and
+Save on a physical drive. The new **Write to floppy...** workflow has not yet
+been confirmed successful on physical media.

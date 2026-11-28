@@ -30,6 +30,7 @@ playground.xcworkspace
 # .swiftpm
 
 .build/
+/release/
 
 # Local signing configuration and private signing assets
 /secrets.json

@@ -26,6 +26,7 @@ public extension HFSVolume {
     /// Adds regular files to a copy. Never replaces existing entries or changes image capacity.
     func addingFiles(_ files: [HFSFileToImport], to directoryID: UInt32 = 2,
                      modifiedAt: Date = Date(), parentModifiedAt: Date? = nil) throws -> Data {
+        if fileSystem == .mfs { return try addingMFSFiles(files, directoryID: directoryID) }
         guard supportsForkReplacement, cleanlyUnmounted else {
             throw HFSError.unsupported("insertion requires a clean, untagged raw or Disk Copy 4.2 image")
         }

@@ -4,6 +4,9 @@ public extension HFSVolume {
     /// Renames and/or moves one item in a copy, preserving its ID, forks and FinderInfo.
     func changingItem(id: UInt32, name: String? = nil, parentID: UInt32? = nil,
                       modifiedAt: Date = Date()) throws -> Data {
+        if fileSystem == .mfs {
+            return try changingMFSItem(id: id, name: name, parentID: parentID, modifiedAt: modifiedAt)
+        }
         guard supportsForkReplacement, cleanlyUnmounted,
               try Binary(bytes: sectorData).u16(1034) & 0x8080 == 0 else {
             throw HFSError.unsupported("item edits require a clean, unlocked, untagged image")
@@ -105,6 +108,13 @@ public extension HFSVolume {
                       finderInfo: Data = Data(repeating: 0, count: 32),
                       createdAt: Date? = nil, folderModifiedAt: Date? = nil,
                       parentModifiedAt: Date? = nil) throws -> Data {
+        if fileSystem == .mfs {
+            guard finderInfo == Data(repeating: 0, count: 32) else {
+                throw HFSError.unsupported("MFS folder metadata import is not supported")
+            }
+            return try addingMFSFolder(name: name, to: parentID, modifiedAt: modifiedAt,
+                                       createdAt: createdAt, folderModifiedAt: folderModifiedAt)
+        }
         let reader = Binary(bytes: sectorData)
         guard supportsForkReplacement, cleanlyUnmounted, try reader.u16(1034) & 0x8080 == 0 else {
             throw HFSError.unsupported("folder creation requires a clean, unlocked, untagged image")
@@ -197,6 +207,7 @@ public extension HFSVolume {
 
     /// Deletes selected items and descendants atomically from a copy.
     func deletingItems(ids: [UInt32], modifiedAt: Date = Date()) throws -> Data {
+        if fileSystem == .mfs { return try deletingMFSFiles(ids: ids) }
         guard !ids.isEmpty, Set(ids).count == ids.count, !ids.contains(2) else {
             throw HFSError.invalid("choose distinct non-root items to delete")
         }
@@ -222,6 +233,7 @@ public extension HFSVolume {
 
     /// Deletes an item and its descendants from a copy, reclaiming both forks.
     func deletingItem(id: UInt32, modifiedAt: Date = Date()) throws -> Data {
+        if fileSystem == .mfs { return try deletingMFSFiles(ids: [id]) }
         let reader = Binary(bytes: sectorData)
         guard supportsForkReplacement, cleanlyUnmounted, try reader.u16(1034) & 0x8080 == 0 else {
             throw HFSError.unsupported("deletion requires a clean, unlocked, untagged image")

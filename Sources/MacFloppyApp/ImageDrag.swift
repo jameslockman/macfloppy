@@ -75,7 +75,7 @@ extension Model {
         }
         guard payloads.count == items.count,
               Set(payloads.map(\.documentID)).count == 1 else { return [] }
-        if payloads[0].documentID == documentID { return .move }
+        if payloads[0].documentID == documentID { return canEditFolders ? .move : [] }
         return payloads.allSatisfy { $0.copiedItem != nil } ? .copy : []
     }
 

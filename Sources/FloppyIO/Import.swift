@@ -72,7 +72,7 @@ public enum HFSImport {
                                                           folderModifiedAt: modified, parentModifiedAt: parentDate)
                     current = try HFSVolume(data: result)
                     image = result
-                    guard let folder = current.entries.first(where: { !previousIDs.contains($0.id) }) else {
+                    guard let folder = current.entries.first(where: { $0.isDirectory && !previousIDs.contains($0.id) }) else {
                         throw MediaError.message("Imported folder is missing from the image")
                     }
                     try add(children, parent: folder.id, parentDate: modified)

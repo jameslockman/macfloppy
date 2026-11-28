@@ -4,6 +4,11 @@ public enum HFSFork: Sendable {
     case data, resource
 }
 
+public enum MacintoshFileSystem: String, Sendable {
+    case hfs = "HFS"
+    case mfs = "MFS"
+}
+
 public struct HFSEntry: Sendable, Identifiable {
     public let id: UInt32
     public let parentID: UInt32
@@ -42,7 +47,10 @@ public struct HFSVolume: Sendable {
     public let freeAllocationBlocks: Int
     public let cleanlyUnmounted: Bool
     public let imageFormat: HFSImageFormat
-    public var supportsForkReplacement: Bool { container.supportsForkReplacement }
+    public let fileSystem: MacintoshFileSystem
+    public let recoveryWarnings: [String]
+    public var supportsForkReplacement: Bool { fileSystem == .hfs && recoveryWarnings.isEmpty && container.supportsForkReplacement }
+    public var supportsMFSForkReplacement: Bool { fileSystem == .mfs && recoveryWarnings.isEmpty && container.supportsForkReplacement }
     public var sectorData: Data { image }
     let container: DiskImage
     private let image: Data
@@ -52,17 +60,38 @@ public struct HFSVolume: Sendable {
     let catalogExtents: [Extent]
     private let entryMap: [UInt32: HFSEntry]
 
-    public init(data: Data) throws {
+    public init(data: Data, recovering: Bool = false) throws {
         let container = try DiskImage(data: Data(data))
         let data = container.sectors
         guard data.count >= 2048, data.count <= Self.maximumImageSize else {
             throw HFSError.unsupported("expected HFS sector data of 2 KiB to 32 MiB; found \(data.count) bytes")
         }
+        if try Binary(bytes: data).u16(1024) == 0xd2d7 {
+            let directory = try MFSDirectory(image: data, recovering: recovering)
+            self.container = container
+            image = data
+            imageFormat = container.format
+            fileSystem = .mfs
+            recoveryWarnings = directory.warnings
+            volumeName = directory.name
+            entries = directory.entries
+            entryMap = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
+            allocationBlockSize = directory.blockSize
+            totalAllocationBlocks = directory.blocks
+            freeAllocationBlocks = directory.freeBlocks
+            allocationStart = directory.allocationStart
+            bitmapStart = 1088
+            cleanlyUnmounted = false
+            overflow = [:]
+            catalogExtents = []
+            return
+        }
         self.container = container
         imageFormat = container.format
+        fileSystem = .hfs
         let reader = Binary(bytes: data)
         guard try reader.u16(1024) == 0x4244 else {
-            throw HFSError.unsupported("no classic HFS (BD) volume at sector 2 in \(container.format.rawValue); HFS+, MFS, FAT and partitioned images are not supported")
+            throw HFSError.unsupported("no classic HFS (BD) or MFS volume at sector 2 in \(container.format.rawValue); HFS+, FAT and partitioned images are not supported")
         }
         let embedded = try reader.u16(1024 + 124)
         guard embedded != 0x482b, embedded != 0x4858 else {
@@ -112,8 +141,10 @@ public struct HFSVolume: Sendable {
         let catalog = try Self.read(data, extents: resolvedCatalog, size: catalogSize,
                                     blockSize: size, allocationStart: start)
         var entries: [HFSEntry] = []
+        var warnings: [String] = []
         var ids = Set<UInt32>()
         for record in try BTree(data: catalog).records {
+          do {
             let r = Binary(bytes: record.bytes)
             let keyLength = Int(try r.u8(0))
             guard keyLength >= 6, keyLength <= 37 else { throw HFSError.invalid("invalid catalog key length") }
@@ -130,9 +161,8 @@ public struct HFSVolume: Sendable {
             let directory = kind == 1
             _ = try r.range(body, directory ? 70 : 102)
             let id = try r.u32(body + (directory ? 6 : 20))
-            guard (id == 2 || id >= 16), ids.insert(id).inserted else {
-                throw HFSError.invalid("reserved or duplicate catalog ID")
-            }
+            guard id == 2 || id >= 16 else { throw HFSError.invalid("reserved catalog ID") }
+            guard ids.insert(id).inserted else { throw HFSError.invalid("duplicate catalog ID") }
             let dataSize = directory ? 0 : Int(try r.u32(body + 26))
             let resourceSize = directory ? 0 : Int(try r.u32(body + 36))
             let dataAllocatedSize = directory ? 0 : Int(try r.u32(body + 30))
@@ -149,6 +179,14 @@ public struct HFSVolume: Sendable {
             }
             let dataExtents = directory ? [] : try Self.extents(r, at: body + 74, blocks: blocks)
             let resourceExtents = directory ? [] : try Self.extents(r, at: body + 86, blocks: blocks)
+            if !directory {
+                for (resource, initial, allocated, logical) in [(false, dataExtents, dataAllocatedSize, dataSize),
+                                                               (true, resourceExtents, resourceAllocatedSize, resourceSize)] {
+                    let resolved = try Self.resolve(initial, id: id, resource: resource, size: allocated,
+                                                    blockSize: size, overflow: overflowMap)
+                    _ = try Self.read(data, extents: resolved, size: logical, blockSize: size, allocationStart: start)
+                }
+            }
             let info = try r.data(body + (directory ? 22 : 4), 16)
                 + r.data(body + (directory ? 38 : 56), 16)
             let created = try r.u32(body + (directory ? 10 : 44))
@@ -160,27 +198,67 @@ public struct HFSVolume: Sendable {
                                     dataExtents: dataExtents, resourceExtents: resourceExtents,
                                     dataAllocatedSize: dataAllocatedSize, resourceAllocatedSize: resourceAllocatedSize,
                                     catalogOffset: record.offset + body))
+          } catch {
+            guard recovering else { throw error }
+            if case HFSError.invalid("duplicate catalog ID") = error { throw error }
+            let r = Binary(bytes: record.bytes)
+            let label = (try? r.name(6, maximum: 31)) ?? "unknown item"
+            warnings.append("Catalog node \(record.offset / 512), \(label): \(error)")
+          }
         }
         guard let root = entries.first(where: { $0.id == 2 }), root.isDirectory, root.parentID == 1 else {
             throw HFSError.invalid("missing root directory")
         }
         let directories = Dictionary(uniqueKeysWithValues: entries.filter(\.isDirectory).map { ($0.id, $0) })
-        var provenDirectories: Set<UInt32> = [2]
+        var valid: [HFSEntry] = []
         for entry in entries where entry.id != 2 {
             var ancestor = entry.parentID
             var visited: Set<UInt32> = [entry.id]
-            var ancestors: [UInt32] = []
-            while !provenDirectories.contains(ancestor) {
+            var validHierarchy = true
+            while ancestor != 2 {
                 guard visited.insert(ancestor).inserted, let parent = directories[ancestor] else {
-                    throw HFSError.invalid("orphaned or cyclic catalog hierarchy")
+                    validHierarchy = false
+                    break
                 }
-                ancestors.append(ancestor)
                 ancestor = parent.parentID
             }
-            provenDirectories.formUnion(ancestors)
-            if entry.isDirectory { provenDirectories.insert(entry.id) }
+            if validHierarchy { valid.append(entry) }
+            else if recovering { warnings.append("\(entry.name) (ID \(entry.id)): missing or cyclic parent folder") }
+            else { throw HFSError.invalid("orphaned or cyclic catalog hierarchy") }
+        }
+        entries = [root] + valid
+        if recovering && !warnings.isEmpty {
+            var owners: [Int: UInt32] = [:]
+            var unsafe = Set<UInt32>()
+            for extent in initialOverflow + resolvedCatalog {
+                for block in extent.start..<(extent.start + extent.count) { owners[block] = 2 }
+            }
+            for item in entries where !item.isDirectory {
+                for (resource, initial, allocated) in [(false, item.dataExtents, item.dataAllocatedSize),
+                                                        (true, item.resourceExtents, item.resourceAllocatedSize)] {
+                    let extents = try Self.resolve(initial, id: item.id, resource: resource, size: allocated,
+                                                   blockSize: size, overflow: overflowMap)
+                    for extent in extents {
+                        for block in extent.start..<(extent.start + extent.count) {
+                            if let owner = owners[block] {
+                                unsafe.insert(item.id)
+                                if owner != 2 { unsafe.insert(owner) }
+                            } else { owners[block] = item.id }
+                            if try reader.u8(bitmap + block / 8) & (0x80 >> (block % 8)) == 0 {
+                                unsafe.insert(item.id)
+                            }
+                        }
+                    }
+                }
+            }
+            entries.removeAll { item in
+                guard unsafe.contains(item.id) else { return false }
+                warnings.append("\(item.name) (ID \(item.id)): overlapping or unallocated fork blocks.")
+                return true
+            }
         }
         self.entries = entries
+        recoveryWarnings = warnings
         entryMap = Dictionary(uniqueKeysWithValues: entries.map { ($0.id, $0) })
         // Validate fork mappings before exposing any part of a damaged catalog.
         for entry in entries where !entry.isDirectory {
@@ -210,6 +288,9 @@ public struct HFSVolume: Sendable {
     /// Replaces an existing fork in a COPY of the image, without allocating blocks or resizing.
     public func replacingFork(id: UInt32, fork: HFSFork, with replacement: Data,
                               modifiedAt: Date = Date()) throws -> Data {
+        if fileSystem == .mfs {
+            return try replacingMFSFork(id: id, fork: fork, with: replacement, modifiedAt: modifiedAt)
+        }
         guard supportsForkReplacement else {
             throw HFSError.unsupported("Disk Copy 4.2 images with sector tags are read-only; edits could invalidate tag metadata")
         }
