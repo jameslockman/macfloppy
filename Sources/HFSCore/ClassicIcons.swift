@@ -119,6 +119,7 @@ struct ClassicResourceFork {
     private let data: Data
     private var ranges: [Key: Range<Int>] = [:]
     private var names: [Key: Data] = [:]
+    private var attributes: [Key: UInt8] = [:]
 
     init(data: Data) throws {
         self.data = data
@@ -190,6 +191,7 @@ struct ClassicResourceFork {
                 guard ranges[key] == nil else { throw HFSError.invalid("duplicate resource ID") }
                 ranges[key] = (start + 4)..<(start + 4 + length)
                 self.names[key] = nameData
+                attributes[key] = try reader.u8(reference + 4)
             }
         }
     }
@@ -206,6 +208,10 @@ struct ClassicResourceFork {
         names[Key(type: type, id: id)]
     }
 
+    func attributes(type: UInt32, id: Int16) -> UInt8? {
+        attributes[Key(type: type, id: id)]
+    }
+
     func replacingResource(type: UInt32, id: Int16, payload: Data) throws -> Data {
         guard let range = ranges[Key(type: type, id: id)], range.count == payload.count else {
             throw HFSError.invalid("resource replacement must preserve its length")
@@ -216,7 +222,78 @@ struct ClassicResourceFork {
         return result
     }
 
-    func addingResource(type: UInt32, id: Int16, name: Data?, payload: Data,
+    func changingResourceID(type: UInt32, from oldID: Int16, to newID: Int16) throws -> Data {
+        guard ranges[Key(type: type, id: oldID)] != nil,
+              ranges[Key(type: type, id: newID)] == nil else {
+            throw HFSError.invalid("resource is missing or destination ID is in use")
+        }
+        let reader = Binary(bytes: data)
+        let map = Int(try reader.u32(4))
+        let types = map + Int(try reader.u16(map + 24))
+        let count = Int(try reader.u16(types)) + 1
+        for index in 0..<count {
+            let record = types + 2 + index * 8
+            guard try reader.u32(record) == type else { continue }
+            let referenceCount = Int(try reader.u16(record + 4)) + 1
+            let references = types + Int(try reader.u16(record + 6))
+            for index in 0..<referenceCount {
+                let offset = references + index * 12
+                if try reader.u16(offset) == UInt16(bitPattern: oldID) {
+                    var result = data
+                    result.put16(UInt16(bitPattern: newID), at: offset)
+                    _ = try ClassicResourceFork(data: result)
+                    return result
+                }
+            }
+        }
+        throw HFSError.invalid("missing resource reference")
+    }
+
+    func removingResource(type: UInt32, id: Int16) throws -> Data {
+        guard ranges[Key(type: type, id: id)] != nil else {
+            throw HFSError.invalid("missing resource reference")
+        }
+        let reader = Binary(bytes: data)
+        let map = Int(try reader.u32(4))
+        let types = map + Int(try reader.u16(map + 24))
+        let typeCount = Int(try reader.u16(types)) + 1
+        var groups: [[Data]] = []
+        var removed = false
+        for index in 0..<typeCount {
+            let record = types + 2 + index * 8
+            let groupType = try reader.u32(record)
+            let rawCount = try reader.u16(record + 4)
+            let count = rawCount == 0xffff ? 0 : Int(rawCount) + 1
+            let references = types + Int(try reader.u16(record + 6))
+            var group: [Data] = []
+            for index in 0..<count {
+                let ref = try reader.data(references + index * 12, 12)
+                let refID = try Binary(bytes: ref).u16(0)
+                if groupType == type && refID == UInt16(bitPattern: id) {
+                    removed = true
+                } else {
+                    group.append(ref)
+                }
+            }
+            groups.append(group)
+        }
+        guard removed else { throw HFSError.invalid("missing resource reference") }
+        var result = data
+        var cursor = types + 2 + typeCount * 8
+        for (index, group) in groups.enumerated() {
+            let record = types + 2 + index * 8
+            result.put16(group.isEmpty ? 0xffff : UInt16(group.count - 1), at: record + 4)
+            result.put16(UInt16(cursor - types), at: record + 6)
+            for ref in group {
+                result.replaceSubrange(cursor..<(cursor + 12), with: ref)
+                cursor += 12
+            }
+        }
+        _ = try ClassicResourceFork(data: result)
+        return result
+    }
+
+    func addingResource(type: UInt32, id: Int16, name: Data?, payload: Data, attributes: UInt8 = 0,
                         replacing: Bool = false) throws -> Data {
         let exists = ranges[Key(type: type, id: id)] != nil
         guard exists == replacing, (name?.count ?? 0) <= 255 else {
@@ -253,6 +330,7 @@ struct ClassicResourceFork {
         reference.put16(UInt16(bitPattern: id), at: 0)
         reference.put16(nameOffset, at: 2)
         reference.put32(UInt32(dataLength), at: 4)
+        reference[4] = attributes
         if replacing {
             guard let index = groups.firstIndex(where: { $0.type == type }),
                   let ref = groups[index].references.firstIndex(where: {

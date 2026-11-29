@@ -5,6 +5,122 @@ import HFSCore
 
 final class DragInteractionTests: XCTestCase {
     @MainActor
+    func testRebuildDesktopStagesChangesAndFailureIsAtomic() async throws {
+        let model = Model()
+        model.volume = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
+        model.rebuildFinderDesktop()
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertTrue(model.hasUnsavedChanges)
+        let desktop = try XCTUnwrap(model.volume?.entries.first { $0.fileTypeName == "FNDR" && $0.creatorName == "ERIK" })
+        XCTAssertGreaterThan(desktop.resourceSize, 0)
+        model.rebuildFinderDesktop()
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertTrue(model.status.contains("already up to date"))
+
+        let blank = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Full"))
+        let full = try HFSVolume(data: blank.addingFiles([
+            HFSFileToImport(name: "Filler", dataFork: Data(repeating: 1, count: blank.freeAllocationBlocks * blank.allocationBlockSize))
+        ]))
+        let failed = Model()
+        failed.volume = full
+        failed.rebuildFinderDesktop()
+        while failed.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(failed.error)
+        XCTAssertFalse(failed.hasUnsavedChanges)
+        XCTAssertEqual(failed.volume?.sectorData, full.sectorData)
+    }
+
+    @MainActor
+    func testImportFailsAtomicallyWhenDesktopCannotSynchronize() async throws {
+        let destination = Model()
+        destination.volume = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
+        destination.rebuildFinderDesktop()
+        while destination.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let before = try XCTUnwrap(destination.volume)
+        var info = Data(repeating: 0, count: 32)
+        info.replaceSubrange(0..<8, with: Data("APPLTEST".utf8))
+        info[8] = 0x20
+        let source = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Source"))
+        let populated = try HFSVolume(data: source.addingFiles([
+            HFSFileToImport(name: "Bad Bundle", dataFork: Data(), resourceFork: Data([1]), finderInfo: info)
+        ]))
+        let item = try XCTUnwrap(populated.entries.first { $0.name == "Bad Bundle" })
+        let copied = try populated.copiedItems(ids: [item.id])
+        destination.importCopiedItems(into: 2) { copied }
+        while destination.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(destination.error)
+        XCTAssertEqual(destination.volume?.sectorData, before.sectorData)
+        XCTAssertNil(destination.volume?.entries.first { $0.name == "Bad Bundle" })
+    }
+
+    @MainActor
+    func testInlineRenameAndCancel() async throws {
+        _ = NSApplication.shared
+        for cancel in [true, false] {
+            let blank = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Disk"))
+            let volume = try HFSVolume(data: blank.addingFiles([
+                HFSFileToImport(name: "Original", dataFork: Data([1]))
+            ]))
+            let model = Model()
+            model.volume = volume
+            let outline = ImageOutlineView(frame: NSRect(x: 0, y: 0, width: 800, height: 200))
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 200),
+                                  styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView?.addSubview(outline)
+            outline.allowsMultipleSelection = true
+            ImageOutline.configureColumns(outline)
+            let coordinator = ImageOutline.Coordinator(model: model)
+            coordinator.outline = outline
+            outline.actionCoordinator = coordinator
+            outline.delegate = coordinator
+            outline.dataSource = coordinator
+            coordinator.update(volume: volume)
+            outline.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            outline.layoutSubtreeIfNeeded()
+            let cell = try XCTUnwrap(outline.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView)
+            let field = try XCTUnwrap(cell.textField)
+            cell.layoutSubtreeIfNeeded()
+            let point = outline.convert(NSPoint(x: 5, y: field.bounds.midY), from: field)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown,
+                                                         location: outline.convert(point, to: nil),
+                                                         modifierFlags: [], timestamp: 0,
+                                                         windowNumber: window.windowNumber, context: nil,
+                                                         eventNumber: 0, clickCount: 2, pressure: 1))
+            outline.mouseDown(with: event)
+            XCTAssertTrue(field.isEditable)
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+            editor.string = "Renamed"
+            if cancel {
+                XCTAssertTrue(coordinator.control(field, textView: editor,
+                                                   doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+            } else {
+                window.makeFirstResponder(outline)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+            while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertNil(model.error)
+            XCTAssertEqual(try model.volume?.entry(id: 16).name, cancel ? "Original" : "Renamed")
+            XCTAssertEqual(model.hasUnsavedChanges, !cancel)
+        }
+    }
+
+    @MainActor
+    func testVolumeRenameIsStagedAndInvalidNameIsReported() async throws {
+        let model = Model()
+        model.volume = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Untitled"))
+        model.renameVolume("New Disk")
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.volume?.volumeName, "New Disk")
+        XCTAssertTrue(model.hasUnsavedChanges)
+        model.renameVolume("invalid:name")
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(model.error)
+        XCTAssertEqual(model.volume?.volumeName, "New Disk")
+    }
+
+    @MainActor
     func testEmptyWindowDropOpensImagesAndImportsRemainingItems() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("MacFloppy-Drop-\(UUID()).img")
         let data = try HFSVolume.blankMFSImage(name: "Dropped")

@@ -1,6 +1,71 @@
 import Foundation
 
 public extension HFSVolume {
+    /// Renames the volume in a copy, including its HFS root catalog records.
+    func renamingVolume(_ name: String, modifiedAt: Date = Date()) throws -> Data {
+        guard (fileSystem == .hfs ? supportsForkReplacement && cleanlyUnmounted : supportsMFSForkReplacement),
+              try Binary(bytes: sectorData).u16(1034) & 0x8080 == 0 else {
+            throw HFSError.unsupported("volume renaming requires an unlocked, untagged image and clean HFS volume")
+        }
+        let newName = try HFSName(name)
+        guard newName.bytes.count <= 27 else {
+            throw HFSError.unsupported("volume name must be at most 27 Mac Roman bytes")
+        }
+        if newName.value == volumeName { return try container.replacingSectors(with: sectorData) }
+        if fileSystem == .mfs {
+            let image = try renamingMFSVolume(newName, modifiedAt: modifiedAt)
+            let checked = try HFSVolume(data: image)
+            guard checked.volumeName == newName.value, try checked.entry(id: 2).name == newName.value else {
+                throw HFSError.invalid("MFS volume rename verification failed")
+            }
+            return image
+        }
+        try validateWriteAllocation()
+        let reader = Binary(bytes: sectorData)
+        let catalog = try Self.read(sectorData, extents: catalogExtents, size: Int(reader.u32(1170)),
+                                    blockSize: allocationBlockSize, allocationStart: allocationStart)
+        try HFSBTreeWriter.validate(catalog, kind: .catalog)
+        var rows = try BTree(data: catalog).records.map(\.bytes)
+        try validateCatalogThreads(rows)
+        for index in rows.indices {
+            let r = Binary(bytes: rows[index])
+            let body = (Int(try r.u8(0)) + 2) & ~1
+            let type = try r.u8(body)
+            if type == 1, try r.u32(body + 6) == 2 {
+                var key = Data(repeating: 0, count: (8 + newName.bytes.count) & ~1)
+                key[0] = UInt8(6 + newName.bytes.count)
+                key.put32(1, at: 2)
+                key[6] = UInt8(newName.bytes.count)
+                key.replaceSubrange(7..<(7 + newName.bytes.count), with: newName.bytes)
+                rows[index] = key + rows[index].subdata(in: body..<rows[index].count)
+            } else if type == 3, try r.u32(2) == 2 {
+                rows[index].replaceSubrange((body + 14)..<(body + 46), with: Data(repeating: 0, count: 32))
+                rows[index][body + 14] = UInt8(newName.bytes.count)
+                rows[index].replaceSubrange((body + 15)..<(body + 15 + newName.bytes.count), with: newName.bytes)
+            }
+        }
+        let result = try rebuildingCatalog(rows, modifiedAt: modifiedAt, volumeName: newName)
+        let checked = try HFSVolume(data: result)
+        guard checked.volumeName == newName.value, try checked.entry(id: 2).name == newName.value else {
+            throw HFSError.invalid("HFS volume rename verification failed")
+        }
+        for original in entries where original.id != 2 {
+            let copy = try checked.entry(id: original.id)
+            guard copy.name == original.name, copy.parentID == original.parentID,
+                  copy.isDirectory == original.isDirectory, copy.finderInfo == original.finderInfo, copy.createdAt == original.createdAt,
+                  copy.modifiedAt == original.modifiedAt, copy.isLocked == original.isLocked else {
+                throw HFSError.invalid("volume rename changed an existing entry")
+            }
+            if !original.isDirectory {
+                guard try checked.data(for: copy) == data(for: original),
+                      try checked.data(for: copy, fork: .resource) == data(for: original, fork: .resource) else {
+                    throw HFSError.invalid("volume rename changed an existing file")
+                }
+            }
+        }
+        return result
+    }
+
     /// Renames and/or moves one item in a copy, preserving its ID, forks and FinderInfo.
     func changingItem(id: UInt32, name: String? = nil, parentID: UInt32? = nil,
                       modifiedAt: Date = Date()) throws -> Data {
@@ -101,7 +166,8 @@ public extension HFSVolume {
                 }
             }
         }
-        return wrapped
+        return try checked.updatingHFSApplicationLocation(item, name: newName,
+                                                           parentID: destination.id, modifiedAt: modifiedAt) ?? wrapped
     }
 
     func addingFolder(name: String, to parentID: UInt32 = 2, modifiedAt: Date = Date(),
@@ -304,13 +370,58 @@ public extension HFSVolume {
                 }
             }
         }
-        return result
+        return try checked.removingHFSApplicationLocations(entries.filter { removed.contains($0.id) },
+                                                            modifiedAt: modifiedAt) ?? result
     }
 }
 
 extension HFSVolume {
+    func resizingHFSResourceFork(id: UInt32, with replacement: Data, modifiedAt: Date) throws -> Data {
+        let reader = Binary(bytes: sectorData)
+        guard fileSystem == .hfs, supportsForkReplacement, cleanlyUnmounted,
+              try reader.u16(1034) & 0x8080 == 0 else {
+            throw HFSError.unsupported("fork resizing requires a clean, unlocked, untagged HFS image")
+        }
+        let item = try entry(id: id)
+        guard !item.isDirectory, !item.isLocked else {
+            throw HFSError.unsupported("fork resizing requires an unlocked file")
+        }
+        guard replacement.count <= sectorData.count else {
+            throw HFSError.unsupported("replacement fork exceeds image capacity")
+        }
+        try validateWriteAllocation()
+        let catalog = try Self.read(sectorData, extents: catalogExtents, size: Int(reader.u32(1170)),
+                                    blockSize: allocationBlockSize, allocationStart: allocationStart)
+        try HFSBTreeWriter.validate(catalog, kind: .catalog)
+        let rows = try BTree(data: catalog).records.map(\.bytes)
+        try validateCatalogThreads(rows)
+        let result = try rebuildingCatalog(rows, modifiedAt: modifiedAt, replacingResource: (id, replacement))
+        let checked = try HFSVolume(data: result)
+        let timestamp = try insertionTimestamp(modifiedAt)
+        guard checked.entries.count == entries.count else { throw HFSError.invalid("fork resizing changed catalog entries") }
+        for original in entries {
+            let copy = try checked.entry(id: original.id)
+            guard copy.name == original.name, copy.parentID == original.parentID,
+                  copy.isDirectory == original.isDirectory, copy.isLocked == original.isLocked,
+                  copy.finderInfo == original.finderInfo, copy.createdAt == original.createdAt,
+                  copy.modifiedAt == (original.id == id
+                    ? Date(timeIntervalSince1970: Double(timestamp) - 2_082_844_800) : original.modifiedAt) else {
+                throw HFSError.invalid("fork resizing changed unrelated catalog metadata")
+            }
+            if !original.isDirectory {
+                guard try checked.data(for: copy) == data(for: original),
+                      try checked.data(for: copy, fork: .resource) ==
+                        (original.id == id ? replacement : data(for: original, fork: .resource)) else {
+                    throw HFSError.invalid("fork resizing changed another file or fork")
+                }
+            }
+        }
+        return result
+    }
+
     private func rebuildingCatalog(_ rows: [Data], modifiedAt: Date, nextID: UInt32? = nil,
-                                   removing removed: Set<UInt32> = []) throws -> Data {
+                                   removing removed: Set<UInt32> = [], volumeName: HFSName? = nil,
+                                   replacingResource replacement: (id: UInt32, data: Data)? = nil) throws -> Data {
         let reader = Binary(bytes: sectorData)
         let timestamp = try insertionTimestamp(modifiedAt)
         let catalog = try Self.read(sectorData, extents: catalogExtents, size: Int(reader.u32(1170)),
@@ -321,8 +432,11 @@ extension HFSVolume {
         try HFSBTreeWriter.validate(overflowTree, kind: .extents)
         let newCatalog = try HFSBTreeWriter.build(rows, kind: .catalog, template: catalog, blockSize: allocationBlockSize)
         let oldOverflowRows = try BTree(data: overflowTree).records.map(\.bytes).filter {
-            let id = try Binary(bytes: $0).u32(2)
-            return id != 4 && !removed.contains(id)
+            let record = Binary(bytes: $0)
+            let id = try record.u32(2)
+            let fork = try record.u8(1)
+            let isReplacedFork = id == replacement?.id && fork == 255
+            return id != 4 && !removed.contains(id) && !isReplacedFork
         }
         var free = (0..<totalAllocationBlocks).map {
             sectorData[bitmapStart + $0 / 8] & UInt8(0x80 >> ($0 % 8)) == 0
@@ -341,19 +455,56 @@ extension HFSVolume {
                 }
             }
         }
+        if let replacement {
+            let file = try entry(id: replacement.id)
+            let extents = try Self.resolve(file.resourceExtents, id: file.id, resource: true,
+                                           size: file.resourceAllocatedSize, blockSize: allocationBlockSize,
+                                           overflow: overflow)
+            for extent in extents {
+                for block in extent.start..<(extent.start + extent.count) { free[block] = true }
+            }
+        }
         var reservation = try HFSBTreeWriter.build(oldOverflowRows, kind: .extents,
                                                    template: overflowTree, blockSize: allocationBlockSize).count
         while reservation <= totalAllocationBlocks * allocationBlockSize {
             var allocator = InsertionAllocator(free: free)
             let newOverflowExtents = try allocator.take(reservation / allocationBlockSize, limit: 3)
             let newCatalogExtents = try allocator.take(newCatalog.count / allocationBlockSize)
+            var finalCatalog = newCatalog
+            var replacementExtents: [Extent] = []
+            if let replacement {
+                replacementExtents = try allocator.take((replacement.data.count + allocationBlockSize - 1) / allocationBlockSize)
+                var updatedRows = rows
+                var found = false
+                for index in updatedRows.indices {
+                    let row = Binary(bytes: updatedRows[index])
+                    let body = (Int(try row.u8(0)) + 2) & ~1
+                    if try row.u8(body) == 2, try row.u32(body + 20) == replacement.id {
+                        updatedRows[index].put32(UInt32(replacement.data.count), at: body + 36)
+                        updatedRows[index].put32(UInt32(replacementExtents.reduce(0) { $0 + $1.count } * allocationBlockSize),
+                                                 at: body + 40)
+                        updatedRows[index].put32(timestamp, at: body + 48)
+                        putExtents(replacementExtents, at: body + 86, in: &updatedRows[index])
+                        found = true
+                        break
+                    }
+                }
+                guard found else { throw HFSError.notFound(replacement.id) }
+                finalCatalog = try HFSBTreeWriter.build(updatedRows, kind: .catalog, template: catalog,
+                                                        blockSize: allocationBlockSize)
+                guard finalCatalog.count == newCatalog.count else {
+                    throw HFSError.invalid("catalog allocation changed unexpectedly")
+                }
+            }
             let newOverflow = try HFSBTreeWriter.build(
-                oldOverflowRows + overflowRecords(newCatalogExtents, id: 4, resource: false),
+                oldOverflowRows + overflowRecords(newCatalogExtents, id: 4, resource: false)
+                    + (replacement.map { overflowRecords(replacementExtents, id: $0.id, resource: true) } ?? []),
                 kind: .extents, template: overflowTree, blockSize: allocationBlockSize, minimumBytes: reservation)
             if newOverflow.count > reservation { reservation = newOverflow.count; continue }
             var result = sectorData
-            store(newCatalog, in: newCatalogExtents, image: &result)
+            store(finalCatalog, in: newCatalogExtents, image: &result)
             store(newOverflow, in: newOverflowExtents, image: &result)
+            if let replacement { store(replacement.data, in: replacementExtents, image: &result) }
             for block in 0..<totalAllocationBlocks {
                 let mask = UInt8(0x80 >> (block % 8))
                 if allocator.free[block] { result[bitmapStart + block / 8] &= ~mask }
@@ -390,13 +541,18 @@ extension HFSVolume {
             putExtents(newCatalogExtents, at: 1174, in: &result)
             result.put32(UInt32(newOverflow.count), at: 1154)
             putExtents(newOverflowExtents, at: 1158, in: &result)
+            if let volumeName {
+                result.replaceSubrange(1060..<1088, with: Data(repeating: 0, count: 28))
+                result[1060] = UInt8(volumeName.bytes.count)
+                result.replaceSubrange(1061..<(1061 + volumeName.bytes.count), with: volumeName.bytes)
+            }
             if try reader.u16(result.count - 1024) == 0x4244 {
                 result.replaceSubrange((result.count - 1024)..<(result.count - 512), with: result.subdata(in: 1024..<1536))
             }
             let wrapped = try container.replacingSectors(with: result)
             let checked = try HFSVolume(data: wrapped)
             try checked.validateWriteAllocation()
-            try checked.validateCatalogThreads(BTree(data: newCatalog).records.map(\.bytes))
+            try checked.validateCatalogThreads(BTree(data: finalCatalog).records.map(\.bytes))
             return wrapped
         }
         throw HFSError.unsupported("not enough space for updated HFS catalog")

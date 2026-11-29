@@ -150,7 +150,7 @@ struct MFSDirectory {
             guard recovering else { throw HFSError.invalid("MFS free-block count disagrees with allocation map") }
             warnings.append("MFS free-block count disagrees with allocation map.")
         }
-        if let desktop = entries.first(where: { $0.name == "DeskTop" && $0.fileTypeName == "FNDR" && $0.creatorName == "ERIK" }),
+        if let desktop = entries.first(where: \.isMFSFinderDesktop),
            desktop.resourceSize > 0 {
             let data = try HFSVolume.read(image, extents: desktop.resourceExtents, size: desktop.resourceSize,
                                           blockSize: blockSize, allocationStart: allocationStart)

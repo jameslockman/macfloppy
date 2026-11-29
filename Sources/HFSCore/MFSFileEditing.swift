@@ -1,5 +1,15 @@
 import Foundation
 
+private func mfsCommentID(_ name: Data) -> Int16 {
+    var hash: UInt16 = 0
+    for byte in name {
+        hash ^= UInt16(byte)
+        hash = (hash >> 1) | (hash << 15)
+        if hash & 0x8000 == 0 { hash = 0 &- hash }
+    }
+    return Int16(bitPattern: hash)
+}
+
 extension HFSVolume {
     func changingMFSItem(id: UInt32, name: String?, parentID: UInt32?, modifiedAt: Date) throws -> Data {
         guard supportsMFSForkReplacement, try Binary(bytes: sectorData).u16(1034) & 0x8080 == 0 else {
@@ -7,7 +17,7 @@ extension HFSVolume {
         }
         let item = try entry(id: id)
         guard id != 2, !item.isLocked,
-              !(item.name == "DeskTop" && item.fileTypeName == "FNDR" && item.creatorName == "ERIK") else {
+              !item.isMFSFinderDesktop else {
             throw HFSError.unsupported("disk root, locked files and Finder's DeskTop cannot be changed")
         }
         let destination = try entry(id: parentID ?? item.parentID)
@@ -32,11 +42,38 @@ extension HFSVolume {
         if item.name == newName && item.parentID == destination.id {
             return try container.replacingSectors(with: sectorData)
         }
+        let commentType: UInt32 = 0x46434d54
+        var commentIDs: (old: Int16, new: Int16)?
+        if item.name != newName, let desktop = entries.first(where: \.isMFSFinderDesktop) {
+            guard let oldName = item.name.data(using: .macOSRoman) else {
+                throw HFSError.invalid("invalid MFS item name")
+            }
+            let oldID = mfsCommentID(oldName)
+            let newID = mfsCommentID(bytes)
+            let fork = try ClassicResourceFork(data: data(for: desktop, fork: .resource))
+            if oldID != newID, fork.resource(type: commentType, id: oldID) != nil {
+                guard !desktop.isLocked else { throw HFSError.unsupported("Finder's DeskTop file is locked") }
+                guard fork.resource(type: commentType, id: newID) == nil else {
+                    throw HFSError.unsupported("the new name conflicts with an existing Finder comment")
+                }
+                for other in entries where other.id != id && other.id != 2 && !other.isMFSFinderDesktop {
+                    guard let otherName = other.name.data(using: .macOSRoman) else {
+                        throw HFSError.invalid("invalid MFS item name")
+                    }
+                    let otherID = mfsCommentID(otherName)
+                    guard otherID != oldID && otherID != newID else {
+                        throw HFSError.unsupported("Finder comments cannot be preserved because item names collide")
+                    }
+                }
+                commentIDs = (oldID, newID)
+            } else if oldID != newID, fork.resource(type: commentType, id: newID) != nil {
+                throw HFSError.unsupported("the new name conflicts with an existing Finder comment")
+            }
+        }
         let folderID = destination.id == 2 ? UInt16(0) : UInt16(destination.id - MFSFinderFolders.folderBase)
         var result: Data
         if item.isDirectory {
-            guard let desktop = entries.first(where: { !$0.isDirectory && $0.name == "DeskTop" &&
-                $0.fileTypeName == "FNDR" && $0.creatorName == "ERIK" }), !desktop.isLocked else {
+            guard let desktop = entries.first(where: \.isMFSFinderDesktop), !desktop.isLocked else {
                 throw HFSError.unsupported("Finder's DeskTop file is missing or locked")
             }
             let fork = try ClassicResourceFork(data: data(for: desktop, fork: .resource))
@@ -125,6 +162,15 @@ extension HFSVolume {
                 }
             }
         }
+        if let commentIDs {
+            guard let desktop = checked.entries.first(where: \.isMFSFinderDesktop) else {
+                throw HFSError.invalid("Finder's DeskTop file is missing")
+            }
+            let fork = try ClassicResourceFork(data: checked.data(for: desktop, fork: .resource))
+            let resource = try fork.changingResourceID(type: commentType, from: commentIDs.old, to: commentIDs.new)
+            result = try checked.replacingMFSFork(id: desktop.id, fork: .resource, with: resource,
+                                                  modifiedAt: modifiedAt, allowDesktop: true)
+        }
         return result
     }
 
@@ -136,8 +182,7 @@ extension HFSVolume {
             throw HFSError.invalid("choose distinct MFS files to delete")
         }
         let removed = try ids.map { try entry(id: $0) }
-        guard removed.allSatisfy({ !$0.isDirectory && !$0.isLocked &&
-            !($0.name == "DeskTop" && $0.fileTypeName == "FNDR" && $0.creatorName == "ERIK") }) else {
+        guard removed.allSatisfy({ !$0.isDirectory && !$0.isLocked && !$0.isMFSFinderDesktop }) else {
             throw HFSError.unsupported("locked files, folders, and Finder's DeskTop metadata cannot be deleted")
         }
         let reader = Binary(bytes: sectorData)

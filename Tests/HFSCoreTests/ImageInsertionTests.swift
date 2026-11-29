@@ -6,6 +6,236 @@ import FloppyIO
 final class ImageInsertionTests: XCTestCase {
     private let date = Date(timeIntervalSince1970: 1_700_000_000)
 
+    func testResizingHFSResourceForkPreservesOtherContents() throws {
+        let blank = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Disk", createdAt: date))
+        let sectors = try blank.addingFiles([
+            HFSFileToImport(name: "Target", dataFork: Data([1]), resourceFork: Data([2]),
+                            createdAt: date, modifiedAt: date),
+            HFSFileToImport(name: "Other", dataFork: Data([3]), resourceFork: Data([4]),
+                            createdAt: date, modifiedAt: date)
+        ], modifiedAt: date)
+        for diskCopy in [false, true] {
+            let source = diskCopy ? Fixture.diskCopyImage(sectors: sectors) : sectors
+            let original = try HFSVolume(data: source)
+            let target = try XCTUnwrap(original.entries.first { $0.name == "Target" })
+            for size in [0, 1, 513, 4000] {
+                let bytes = Data((0..<size).map { UInt8($0 % 251) })
+                let result = try original.resizingHFSResourceFork(id: target.id, with: bytes, modifiedAt: date)
+                let copy = try HFSVolume(data: result)
+                XCTAssertEqual(copy.imageFormat, original.imageFormat)
+                XCTAssertEqual(try copy.data(for: copy.entry(id: target.id), fork: .resource), bytes)
+                XCTAssertEqual(try copy.data(for: copy.entry(id: target.id)), Data([1]))
+                try copy.validateWriteAllocation()
+            }
+            XCTAssertThrowsError(try original.resizingHFSResourceFork(id: target.id,
+                with: Data(repeating: 0, count: sectors.count), modifiedAt: date))
+            XCTAssertEqual(original.sectorData, sectors)
+        }
+        let tagged = try HFSVolume(data: Fixture.diskCopyImage(sectors: sectors, withTags: true))
+        XCTAssertThrowsError(try tagged.resizingHFSResourceFork(id: 16, with: Data(), modifiedAt: date))
+        var locked = sectors
+        locked.put16(0x0180, at: 1034)
+        XCTAssertThrowsError(try HFSVolume(data: locked).resizingHFSResourceFork(id: 16, with: Data(), modifiedAt: date))
+        let withLockedFile = try HFSVolume(data: blank.addingFiles([
+            HFSFileToImport(name: "Locked", dataFork: Data(), resourceFork: Data([1]), locked: true)
+        ], modifiedAt: date))
+        let lockedFile = try XCTUnwrap(withLockedFile.entries.first { $0.name == "Locked" })
+        XCTAssertThrowsError(try withLockedFile.resizingHFSResourceFork(id: lockedFile.id, with: Data(), modifiedAt: date))
+    }
+
+    func testResizingHFSResourceForkHandlesOverflowExtents() throws {
+        let volume = try HFSVolume(data: fragmentedImage())
+        let bytes = Data(repeating: 0x5a, count: 8 * 512)
+        let added = try HFSVolume(data: volume.addingFiles([
+            HFSFileToImport(name: "Fragmented", dataFork: bytes, resourceFork: bytes,
+                            createdAt: date, modifiedAt: date)
+        ], modifiedAt: date))
+        let target = try XCTUnwrap(added.entries.first { $0.name == "Fragmented" })
+        XCTAssertNotNil(added.overflow[ExtentKey(id: target.id, resource: true, start: 3)])
+        let resized = try HFSVolume(data: added.resizingHFSResourceFork(id: target.id, with: Data([7]), modifiedAt: date))
+        XCTAssertEqual(try resized.data(for: resized.entry(id: target.id)), bytes)
+        XCTAssertEqual(try resized.data(for: resized.entry(id: target.id), fork: .resource), Data([7]))
+        XCTAssertFalse(resized.overflow.keys.contains { $0.id == target.id && $0.resource })
+        try resized.validateWriteAllocation()
+        let grown = try HFSVolume(data: resized.resizingHFSResourceFork(id: target.id, with: bytes, modifiedAt: date))
+        XCTAssertNotNil(grown.overflow[ExtentKey(id: target.id, resource: true, start: 3)])
+        XCTAssertEqual(try grown.data(for: grown.entry(id: target.id)), bytes)
+        XCTAssertEqual(try grown.data(for: grown.entry(id: target.id), fork: .resource), bytes)
+        try grown.validateWriteAllocation()
+    }
+
+    func testResizingFinderDesktopOnProvidedHFSImageWhenEnabled() throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_HFS_DESKTOP_SAMPLE"] else {
+            throw XCTSkip("Set MACFLOPPY_HFS_DESKTOP_SAMPLE to a Finder desktop test image.")
+        }
+        let source = try Data(contentsOf: URL(fileURLWithPath: path))
+        let volume = try HFSVolume(data: source)
+        let desktop = try XCTUnwrap(volume.entries.first { $0.name == "Desktop" && $0.parentID == 2 })
+        let oldResources = try volume.data(for: desktop, fork: .resource)
+        let fork = try ClassicResourceFork(data: oldResources)
+        let appl = try XCTUnwrap(fork.resource(type: 0x4150504c, id: 0))
+        let replacement = try fork.addingResource(type: 0x54455354, id: 128, name: nil,
+                                                   payload: Data(repeating: 0x5a, count: 1024))
+        let image = try volume.resizingHFSResourceFork(id: desktop.id, with: replacement, modifiedAt: date)
+        let copy = try HFSVolume(data: image)
+        let newResources = try ClassicResourceFork(data: copy.data(for: copy.entry(id: desktop.id), fork: .resource))
+        XCTAssertEqual(newResources.resource(type: 0x4150504c, id: 0), appl)
+        XCTAssertEqual(newResources.resource(type: 0x54455354, id: 128), Data(repeating: 0x5a, count: 1024))
+        let application = try XCTUnwrap(volume.entries.first { $0.name == "MacPaint 2.0" })
+        let renamed = try HFSVolume(data: volume.changingItem(id: application.id, name: "Paint",
+                                                             modifiedAt: date))
+        let renamedDesktop = try renamed.entry(id: desktop.id)
+        let renamedResources = try ClassicResourceFork(data: renamed.data(for: renamedDesktop, fork: .resource))
+        let renamedApplications = try XCTUnwrap(renamedResources.resource(type: 0x4150504c, id: 0))
+        XCTAssertNotNil(renamedApplications.range(of: Data("Paint".utf8)))
+        XCTAssertNil(renamedApplications.range(of: Data("MacPaint 2.0".utf8)))
+        XCTAssertNotNil(renamedApplications.range(of: Data("MACBILLBoard 4.0".utf8)))
+        let deleted = try HFSVolume(data: volume.deletingItem(id: application.id, modifiedAt: date))
+        let deletedDesktop = try deleted.entry(id: desktop.id)
+        let deletedResources = try ClassicResourceFork(data: deleted.data(for: deletedDesktop, fork: .resource))
+        let remainingApplications = try XCTUnwrap(deletedResources.resource(type: 0x4150504c, id: 0))
+        XCTAssertNil(remainingApplications.range(of: Data("MacPaint 2.0".utf8)))
+        XCTAssertNotNil(remainingApplications.range(of: Data("MACBILLBoard 4.0".utf8)))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), source)
+        try copy.validateWriteAllocation()
+    }
+
+    func testRenamingAndMovingApplicationUpdatesFinderDesktop() throws {
+        func applicationRecord(_ creator: String, _ parent: UInt32, _ name: String) -> Data {
+            let bytes = Data(name.utf8)
+            var record = Data(repeating: 0, count: (9 + bytes.count + 1) & ~1)
+            record.replaceSubrange(0..<4, with: Data(creator.utf8))
+            record.put32(parent, at: 4)
+            record[8] = UInt8(bytes.count)
+            record.replaceSubrange(9..<(9 + bytes.count), with: bytes)
+            return record
+        }
+        let blank = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Disk", createdAt: date))
+        let withFolder = try HFSVolume(data: blank.addingFolder(name: "Folder", modifiedAt: date))
+        let folder = try XCTUnwrap(withFolder.entries.first { $0.name == "Folder" })
+        let oldRecord = applicationRecord("TEST", 2, "Old")
+        let otherRecord = applicationRecord("OTHR", 2, "Other")
+        let empty = try ClassicResourceFork.empty()
+        var resources = try empty.addingResource(type: 0x4150504c, id: 0, name: nil,
+                                                 payload: oldRecord + otherRecord)
+        let withApplications = try ClassicResourceFork(data: resources)
+        resources = try withApplications.addingResource(type: 0x46434d54, id: 123, name: nil, payload: Data([1, 120]))
+        var desktopInfo = Data(repeating: 0, count: 32)
+        desktopInfo.replaceSubrange(0..<8, with: Data("FNDRERIK".utf8))
+        var appInfo = Data(repeating: 0, count: 32)
+        appInfo.replaceSubrange(0..<8, with: Data("APPLTEST".utf8))
+        let original = try HFSVolume(data: withFolder.addingFiles([
+            HFSFileToImport(name: "Desktop", dataFork: Data(), resourceFork: resources, finderInfo: desktopInfo),
+            HFSFileToImport(name: "Old", dataFork: Data([42]), finderInfo: appInfo)
+        ], modifiedAt: date))
+        let app = try XCTUnwrap(original.entries.first { $0.name == "Old" })
+        var newAppInfo = Data(repeating: 0, count: 32)
+        newAppInfo.replaceSubrange(0..<8, with: Data("APPLNEWC".utf8))
+        let added = try HFSVolume(data: original.addingFiles([
+            HFSFileToImport(name: "Added", dataFork: Data([3]), finderInfo: newAppInfo)
+        ], to: folder.id, modifiedAt: date))
+        let addedDesktop = try XCTUnwrap(added.entries.first(where: \.isFinderDesktop))
+        let addedFork = try ClassicResourceFork(data: added.data(for: addedDesktop, fork: .resource))
+        XCTAssertEqual(addedFork.resource(type: 0x4150504c, id: 0),
+                       applicationRecord("NEWC", folder.id, "Added") + oldRecord + otherRecord)
+        XCTAssertEqual(addedFork.resource(type: 0x46434d54, id: 123), Data([1, 120]))
+        let addedApp = try XCTUnwrap(added.entries.first { $0.name == "Added" })
+        let deletedAdded = try HFSVolume(data: added.deletingItem(id: addedApp.id, modifiedAt: date))
+        let deletedDesktop = try XCTUnwrap(deletedAdded.entries.first(where: \.isFinderDesktop))
+        let deletedFork = try ClassicResourceFork(data: deletedAdded.data(for: deletedDesktop, fork: .resource))
+        XCTAssertEqual(deletedFork.resource(type: 0x4150504c, id: 0), oldRecord + otherRecord)
+        XCTAssertThrowsError(try original.addingFiles([
+            HFSFileToImport(name: "Another Copy", dataFork: Data(), finderInfo: appInfo)
+        ], to: folder.id, modifiedAt: date))
+        let result = try HFSVolume(data: original.changingItem(id: app.id, name: "New Name",
+                                                               parentID: folder.id, modifiedAt: date))
+        let desktop = try XCTUnwrap(result.entries.first(where: \.isFinderDesktop))
+        let after = try ClassicResourceFork(data: result.data(for: desktop, fork: .resource))
+        XCTAssertEqual(after.resource(type: 0x4150504c, id: 0),
+                       applicationRecord("TEST", folder.id, "New Name") + otherRecord)
+        XCTAssertEqual(after.resource(type: 0x46434d54, id: 123), Data([1, 120]))
+        XCTAssertEqual(try result.data(for: result.entry(id: app.id)), Data([42]))
+        let removed = try HFSVolume(data: result.deletingItem(id: folder.id, modifiedAt: date))
+        let survivingDesktop = try XCTUnwrap(removed.entries.first(where: \.isFinderDesktop))
+        let afterRemoval = try ClassicResourceFork(data: removed.data(for: survivingDesktop, fork: .resource))
+        XCTAssertEqual(afterRemoval.resource(type: 0x4150504c, id: 0), otherRecord)
+        XCTAssertEqual(afterRemoval.resource(type: 0x46434d54, id: 123), Data([1, 120]))
+
+        let originalDesktop = try XCTUnwrap(original.entries.first(where: \.isFinderDesktop))
+        let originalFork = try ClassicResourceFork(data: original.data(for: originalDesktop, fork: .resource))
+        let conflicting = oldRecord + otherRecord + applicationRecord("TEST", folder.id, "New Name")
+        let conflictFork = try originalFork.addingResource(type: 0x4150504c, id: 0, name: nil,
+                                                           payload: conflicting, replacing: true)
+        let conflictVolume = try HFSVolume(data: original.resizingHFSResourceFork(id: originalDesktop.id,
+                                                                                 with: conflictFork, modifiedAt: date))
+        XCTAssertThrowsError(try conflictVolume.changingItem(id: app.id, name: "New Name",
+                                                              parentID: folder.id, modifiedAt: date))
+        XCTAssertEqual(try conflictVolume.entry(id: app.id).name, "Old")
+
+        let locked = try HFSVolume(data: withFolder.addingFiles([
+            HFSFileToImport(name: "Desktop", dataFork: Data(), resourceFork: resources,
+                            finderInfo: desktopInfo, locked: true),
+            HFSFileToImport(name: "Old", dataFork: Data([42]), finderInfo: appInfo)
+        ], modifiedAt: date))
+        let lockedApp = try XCTUnwrap(locked.entries.first { $0.name == "Old" })
+        XCTAssertThrowsError(try locked.changingItem(id: lockedApp.id, name: "New", modifiedAt: date))
+        XCTAssertThrowsError(try locked.deletingItem(id: lockedApp.id, modifiedAt: date))
+    }
+
+    func testAddingHFSApplicationCreatesMissingLocationResource() throws {
+        let blank = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Disk", createdAt: date))
+        var desktopInfo = Data(repeating: 0, count: 32)
+        desktopInfo.replaceSubrange(0..<8, with: Data("FNDRERIK".utf8))
+        let empty = try ClassicResourceFork.empty()
+        let desktopResources = try empty.addingResource(type: 0x46434d54, id: 123, name: nil,
+                                                         payload: Data([1, 120]))
+        let withDesktop = try HFSVolume(data: blank.addingFiles([
+            HFSFileToImport(name: "Desktop", dataFork: Data(), resourceFork: desktopResources, finderInfo: desktopInfo)
+        ], modifiedAt: date))
+        var info = Data(repeating: 0, count: 32)
+        info.replaceSubrange(0..<8, with: Data("APPLTEST".utf8))
+        let added = try HFSVolume(data: withDesktop.addingFiles([
+            HFSFileToImport(name: "Application", dataFork: Data([1]), finderInfo: info)
+        ], modifiedAt: date))
+        let desktop = try XCTUnwrap(added.entries.first(where: \.isFinderDesktop))
+        let resource = try ClassicResourceFork(data: added.data(for: desktop, fork: .resource))
+        var expected = Data("TEST".utf8) + Data(repeating: 0, count: 4) + Data([11]) + Data("Application".utf8)
+        expected.put32(2, at: 4)
+        XCTAssertEqual(resource.resource(type: 0x4150504c, id: 0), expected)
+        XCTAssertEqual(resource.resource(type: 0x46434d54, id: 123), Data([1, 120]))
+    }
+
+    func testRenameHFSVolumePreservesBootBlocksFilesAndCatalog() throws {
+        for capacity in [HFSFloppyCapacity.doubleDensity800K, .highDensity1440K] {
+            let blank = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Untitled", capacity: capacity))
+            var sectors = try blank.addingFiles([
+                HFSFileToImport(name: "Document", dataFork: Data([1, 2]), resourceFork: Data([3]))
+            ])
+            sectors.replaceSubrange(0..<4, with: [0x4c, 0x4b, 0x12, 0x34])
+            let input = Fixture.diskCopyImage(sectors: sectors)
+            let volume = try HFSVolume(data: input)
+            let changed = try volume.renamingVolume("Caf\u{00e9}", modifiedAt: date)
+            let result = try HFSVolume(data: changed)
+            XCTAssertEqual(result.imageFormat, .diskCopy42)
+            XCTAssertEqual(result.volumeName, "Caf\u{00e9}")
+            XCTAssertEqual(try result.entry(id: 2).name, "Caf\u{00e9}")
+            XCTAssertEqual(result.sectorData.prefix(1024), sectors.prefix(1024))
+            XCTAssertEqual(result.sectorData[1024..<1536], result.sectorData[(sectors.count - 1024)..<(sectors.count - 512)])
+            let file = try XCTUnwrap(result.entries.first { $0.name == "Document" })
+            XCTAssertEqual(try result.data(for: file), Data([1, 2]))
+            XCTAssertEqual(try result.data(for: file, fork: .resource), Data([3]))
+            XCTAssertNoThrow(try result.addingFiles([HFSFileToImport(name: "Another", dataFork: Data())]))
+            XCTAssertThrowsError(try volume.renamingVolume(""))
+            XCTAssertThrowsError(try volume.renamingVolume(String(repeating: "a", count: 28)))
+            XCTAssertThrowsError(try HFSVolume(data: Fixture.diskCopyImage(sectors: sectors, withTags: true)).renamingVolume("New"))
+            var locked = sectors
+            locked.put16(0x0180, at: 1034)
+            XCTAssertThrowsError(try HFSVolume(data: locked).renamingVolume("New"))
+            locked.put16(0, at: 1034)
+            XCTAssertThrowsError(try HFSVolume(data: locked).renamingVolume("New"))
+        }
+    }
+
     func testRepairsDamagedLeafOffsetsWithoutChangingRecordsOrForks() throws {
         let blank = try HFSVolume(data: HFSVolume.blankFloppyImage(name: "Test", createdAt: date))
         let original = try blank.addingFiles([
@@ -157,13 +387,26 @@ final class ImageInsertionTests: XCTestCase {
                     image.put32(1024, at: 1132)
                     image = try XCTUnwrap(HFSVolume(data: image).repairingLegacyBlankImageMetadata())
                 }
+                image = try HFSVolume(data: image).renamingVolume("Renamed", modifiedAt: date)
+                let withFile = try HFSVolume(data: HFSVolume(data: image).addingFiles([
+                    HFSFileToImport(name: "Resized", dataFork: Data([1]), resourceFork: Data([2]))
+                ], modifiedAt: date))
+                let entry = try XCTUnwrap(withFile.entries.first { $0.name == "Resized" })
+                let resource = Data(repeating: 0x5a, count: 2049)
+                image = try withFile.resizingHFSResourceFork(id: entry.id, with: resource, modifiedAt: date)
                 let file = directory.appendingPathComponent("Test.img")
                 try image.write(to: file)
                 try run("hmount", [file.path])
+                let exported = directory.appendingPathComponent("\(UUID()).bin")
+                try run("hcopy", ["-m", ":Resized", exported.path])
+                let macBinary = try Data(contentsOf: exported)
+                XCTAssertEqual(try Binary(bytes: macBinary).u32(87), UInt32(resource.count))
+                XCTAssertEqual(macBinary.subdata(in: 256..<(256 + resource.count)), resource)
                 for index in 0..<12 { try run("hmkdir", ["Folder \(index)"]) }
                 try run("humount", [])
                 let modified = try HFSVolume(data: Data(contentsOf: file))
-                XCTAssertEqual(modified.entries.filter { $0.id != 2 }.count, 12)
+                XCTAssertEqual(modified.volumeName, "Renamed")
+                XCTAssertEqual(modified.entries.filter { $0.id != 2 }.count, 13)
                 try modified.validateWriteAllocation()
             }
         }

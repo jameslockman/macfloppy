@@ -208,7 +208,8 @@ public extension HFSVolume {
                     throw HFSError.invalid("imported file verification failed")
                 }
             }
-            return wrapped
+            let inserted = try files.indices.map { try checked.entry(id: nextID + UInt32($0)) }
+            return try checked.addingHFSApplicationLocations(inserted, modifiedAt: modifiedAt) ?? wrapped
         }
         throw HFSError.unsupported("not enough space for HFS metadata")
     }

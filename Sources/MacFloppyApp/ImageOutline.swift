@@ -58,13 +58,15 @@ struct ImageOutline: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
+    final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate, NSTextFieldDelegate {
         let model: Model
         weak var outline: NSOutlineView?
         var groups: [UInt32: [Node]] = [:]
         var nodes: [UInt32: Node] = [:]
         private var displayedVolume: HFSVolume?
         private var suppressSelection = false
+        private weak var editingField: NSTextField?
+        private var cancellingEdit = false
 
         init(model: Model) { self.model = model }
 
@@ -121,6 +123,8 @@ struct ImageOutline: NSViewRepresentable {
             switch key {
             case "name":
                 field.stringValue = entry.name
+                field.tag = Int(entry.id)
+                field.delegate = self
                 let icon = NSImageView()
                 icon.image = model.icons[entry.id] ?? NSImage(systemSymbolName: entry.isDirectory ? "folder" : "doc",
                                                                accessibilityDescription: nil)
@@ -150,6 +154,44 @@ struct ImageOutline: NSViewRepresentable {
                 field.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
             ])
             return cell
+        }
+
+        func beginEditingName(at row: Int) {
+            guard let outline, model.canEditFolders, model.selectedIDs.count == 1,
+                  let node = outline.item(atRow: row) as? Node,
+                  model.selectedIDs.contains(node.entry.id),
+                  !node.entry.isLocked,
+                  let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView,
+                  let field = cell.textField else { return }
+            editingField = field
+            field.isEditable = true
+            field.isSelectable = true
+            field.isBezeled = true
+            field.drawsBackground = true
+            field.selectText(nil)
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField, field === editingField else { return }
+            editingField = nil
+            let cancelled = cancellingEdit || (notification.userInfo?["NSTextMovement"] as? Int) == NSCancelTextMovement
+            cancellingEdit = false
+            let id = UInt32(field.tag)
+            let name = field.stringValue
+            guard let original = nodes[id]?.entry.name else { return }
+            field.isEditable = false
+            field.isSelectable = false
+            field.isBezeled = false
+            field.drawsBackground = false
+            field.stringValue = original
+            if !cancelled && name != original { model.changeItem(id, name: name) }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard control === editingField, commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+            cancellingEdit = true
+            control.window?.makeFirstResponder(outline)
+            return true
         }
 
         func outlineViewSelectionDidChange(_ notification: Notification) {
@@ -265,18 +307,46 @@ struct ImageOutline: NSViewRepresentable {
 }
 
 final class ImageOutlineCell: NSTableCellView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        textField?.currentEditor() == nil ? nil : super.hitTest(point)
+    }
 }
 
 final class ImageOutlineView: NSOutlineView {
     weak var actionCoordinator: ImageOutline.Coordinator?
+    private var pendingRename: DispatchWorkItem?
+    private var renameMonitor: Any?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window { window.acceptsMouseMovedEvents = true }
+        else { cancelPendingRename() }
+    }
+
+    private func cancelPendingRename() {
+        pendingRename?.cancel()
+        pendingRename = nil
+        if let renameMonitor { NSEvent.removeMonitor(renameMonitor) }
+        renameMonitor = nil
+    }
 
     override func menu(for event: NSEvent) -> NSMenu? {
         actionCoordinator?.menu(for: row(at: convert(event.locationInWindow, from: nil)))
     }
 
     override func mouseDown(with event: NSEvent) {
-        let row = row(at: convert(event.locationInWindow, from: nil))
+        cancelPendingRename()
+        let point = convert(event.locationInWindow, from: nil)
+        let row = row(at: point)
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let nameHit = isNameText(at: point, row: row)
+        if event.clickCount == 2, modifiers.isEmpty, nameHit {
+            if !selectedRowIndexes.contains(row) {
+                selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            actionCoordinator?.beginEditingName(at: row)
+            return
+        }
         if event.modifierFlags.contains(.option), !event.modifierFlags.contains(.shift), row >= 0 {
             window?.makeFirstResponder(self)
             if selectedRowIndexes.contains(row) { deselectRow(row) }
@@ -284,6 +354,33 @@ final class ImageOutlineView: NSOutlineView {
         } else {
             super.mouseDown(with: event)
         }
+        guard event.clickCount == 1, modifiers.isEmpty, nameHit else { return }
+        let location = NSEvent.mouseLocation
+        let clickLocation = window?.convertPoint(toScreen: event.locationInWindow)
+        guard let clickLocation, hypot(location.x - clickLocation.x, location.y - clickLocation.y) < 3 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.cancelPendingRename()
+            guard self.window?.isKeyWindow == true, NSEvent.pressedMouseButtons == 0,
+                  self.selectedRowIndexes == IndexSet(integer: row),
+                  hypot(NSEvent.mouseLocation.x - location.x, NSEvent.mouseLocation.y - location.y) < 3 else { return }
+            self.actionCoordinator?.beginEditingName(at: row)
+        }
+        pendingRename = work
+        renameMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDown,
+                                                                     .otherMouseDown, .scrollWheel, .keyDown]) { [weak self] event in
+            self?.cancelPendingRename()
+            return event
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+    }
+
+    private func isNameText(at point: NSPoint, row: Int) -> Bool {
+        guard row >= 0, let cell = view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView,
+              let field = cell.textField else { return false }
+        var rect = convert(field.bounds, from: field)
+        rect.size.width = min(rect.width, field.cell?.cellSize.width ?? rect.width)
+        return rect.contains(point)
     }
 
     @objc func copy(_ sender: Any?) { actionCoordinator?.model.copySelection() }

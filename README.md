@@ -104,6 +104,26 @@ Previews do not change forks or assign custom Finder icons.
   paste items within or between image windows. Dragging within an image moves
   items; dragging between images copies them. Selected folders include their
   contents when copied or deleted.
+- Double-click the disk name to rename the volume. Double-click an item name,
+  or click it and pause without moving the pointer, to edit it in the list.
+  Press Return to apply or Escape to cancel. Volume names are limited to 27
+  Mac Roman bytes; item name limits depend on the filesystem.
+  MFS item renames preserve supported Finder comments and are refused when
+  comment IDs are ambiguous or collide.
+- Choose **Rebuild Desktop (Experimental)** to create a missing Finder desktop or update
+  supported application locations and bundled icons. Subsequent content edits
+  synchronize an existing desktop; if synchronization fails, the edit is
+  refused without changing the staged image.
+  Existing MFS folders, comments, and unrelated resources are retained.
+  Ambiguous creators, unsupported bundle formats, locked desktops, and
+  insufficient space can prevent a rebuild or edit. Existing associations
+  whose source cannot be identified are retained rather than guessed away.
+  Compressed Finder bundles cannot currently be rebuilt; adding, removing,
+  or changing one is refused when a desktop must be synchronized. Unrelated
+  edits can proceed while an unchanged compressed bundle's cached associations
+  are preserved. Rebuild such disks in a classic Mac Finder instead.
+  Desktop formats are private and vary by Finder version: use **Save As**
+  and test important images on your intended classic Mac or emulator.
 - Right-click a file to replace its data or resource fork. HFS replacement
   requires the same logical fork length; MFS replacement can resize the fork
   if sufficient space is available.
@@ -393,3 +413,14 @@ MacFloppy has been fully tested, including physical USB floppy capture and
 writing through the app and CLI. The Swift test suite uses synthetic images and
 has optional tests for local sample images. Some classic Finder metadata and
 damaged-media cases remain conservatively unsupported.
+
+## Changes in 1.0.1
+
+- Rename disks by double-clicking their names, and rename files and folders
+  directly in the list.
+- Added **Rebuild Desktop (Experimental)** to create missing Finder Desktop
+  files and rebuild supported application and icon associations.
+- Synchronize supported Desktop metadata after content edits, preserving
+  existing MFS folders and comments where supported. Unsupported or ambiguous
+  cases are refused rather than silently changing the staged image.
+- Improved preservation of supported Finder comments when renaming MFS items.
