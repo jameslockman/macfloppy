@@ -391,7 +391,8 @@ final class Model: ObservableObject {
         Task {
             do {
                 let result = try await Task.detached {
-                    let image = try HFSImport.addingItems(urls, to: volume, directoryID: directory.id)
+                    let staged = try HFSImport.addingItems(urls, to: volume, directoryID: directory.id)
+                    let image = try HFSVolume(data: staged).synchronizingFinderDesktop(after: volume)
                     let copy = try HFSVolume(data: image)
                     return (volume: copy, catalog: ImageIconCatalog(volume: copy), image: image)
                 }.value
@@ -570,6 +571,56 @@ final class Model: ObservableObject {
         changeItem(id, name: field.stringValue)
     }
 
+    func renameVolume(_ name: String) {
+        guard canEditFolders, let volume, name != volume.volumeName else { return }
+        busy = true
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let image = try volume.renamingVolume(name)
+                    let copy = try HFSVolume(data: image)
+                    return (image, copy, ImageIconCatalog(volume: copy))
+                }.value
+                if result.0 != imageData {
+                    self.volume = result.1
+                    imageData = result.0
+                    hasUnsavedChanges = true
+                    loadIcons(result.2)
+                    status = "Disk renamed in memory. Use Save or Save As to keep the change."
+                }
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+
+    func rebuildFinderDesktop() {
+        guard canInsertFiles, let volume else { return }
+        busy = true
+        status = "Rebuilding Finder desktop in memory..."
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let image = try volume.rebuildingFinderDesktop()
+                    let copy = try HFSVolume(data: image)
+                    return (image, copy, ImageIconCatalog(volume: copy))
+                }.value
+                if result.0 != imageData {
+                    self.volume = result.1
+                    imageData = result.0
+                    hasUnsavedChanges = true
+                    loadIcons(result.2)
+                    status = "Finder desktop rebuilt in memory. Use Save or Save As to keep the changes."
+                } else {
+                    status = "Finder desktop is already up to date."
+                }
+            } catch {
+                self.error = String(describing: error)
+                status = "Finder desktop rebuild failed. Pending image contents remain unchanged."
+            }
+            busy = false
+        }
+    }
+
     func chooseMoveDestination(_ id: UInt32) {
         guard canEditFolders, let volume else { return }
         let alert = NSAlert()
@@ -642,8 +693,9 @@ final class Model: ObservableObject {
                     if let movingItem {
                         image = try folderVolume.changingItem(id: movingItem, parentID: folder.id)
                     } else { image = folderImage }
-                    let copy = try HFSVolume(data: image)
-                    return (image: image, volume: copy, catalog: ImageIconCatalog(volume: copy), folderID: folder.id)
+                    let synchronized = try HFSVolume(data: image).synchronizingFinderDesktop(after: volume)
+                    let copy = try HFSVolume(data: synchronized)
+                    return (image: synchronized, volume: copy, catalog: ImageIconCatalog(volume: copy), folderID: folder.id)
                 }.value
                 self.volume = result.volume
                 imageData = result.image
@@ -662,7 +714,8 @@ final class Model: ObservableObject {
         Task {
             do {
                 let result = try await Task.detached {
-                    let image = try volume.changingItem(id: id, name: name, parentID: parentID)
+                    let staged = try volume.changingItem(id: id, name: name, parentID: parentID)
+                    let image = try HFSVolume(data: staged).synchronizingFinderDesktop(after: volume)
                     let copy = try HFSVolume(data: image)
                     return (image: image, volume: copy, catalog: ImageIconCatalog(volume: copy))
                 }.value
@@ -705,8 +758,10 @@ final class Model: ObservableObject {
                         current = try HFSVolume(data: next)
                         image = next
                     }
-                    guard let image else { throw MediaError.message("No items were moved.") }
-                    return (image, current, ImageIconCatalog(volume: current))
+                    guard image != nil else { throw MediaError.message("No items were moved.") }
+                    let synchronized = try current.synchronizingFinderDesktop(after: volume)
+                    let copy = try HFSVolume(data: synchronized)
+                    return (synchronized, copy, ImageIconCatalog(volume: copy))
                 }.value
                 if result.0 != imageData {
                     self.volume = result.1
@@ -749,7 +804,8 @@ final class Model: ObservableObject {
         Task {
             do {
                 let result = try await Task.detached {
-                    let image = try volume.deletingItems(ids: ids)
+                    let staged = try volume.deletingItems(ids: ids)
+                    let image = try HFSVolume(data: staged).synchronizingFinderDesktop(after: volume)
                     let copy = try HFSVolume(data: image)
                     return (image: image, volume: copy, catalog: ImageIconCatalog(volume: copy))
                 }.value
@@ -891,7 +947,9 @@ final class Model: ObservableObject {
             do {
                 let result = try await Task.detached {
                     let bytes = try MediaIO.readFile(replacement)
-                    let image = try volume.replacingFork(id: selection, fork: fork, with: bytes)
+                    let staged = try volume.replacingFork(id: selection, fork: fork, with: bytes)
+                    let image = fork == .resource
+                        ? try HFSVolume(data: staged).synchronizingFinderDesktop(after: volume) : staged
                     let copy = try HFSVolume(data: image)
                     return (volume: copy, image: image, catalog: ImageIconCatalog(volume: copy))
                 }.value
@@ -1233,6 +1291,13 @@ private struct MacFloppyHelp: View {
                     to create a populated image. Dropped image files open in separate windows.
 
                     Add, drag, copy, paste, rename, move or delete items where the image permits editing. \
+                    Double-click the disk name to rename it. Double-click an item name, or click and \
+                    pause without moving the pointer, to edit it in the list. Return applies the name; \
+                    Escape cancels. \
+                    Rebuild Desktop (Experimental) creates or updates supported Finder associations. Content edits \
+                    synchronize an existing desktop; unsupported metadata or insufficient space can \
+                    prevent the edit. Compressed Finder bundles cannot currently be rebuilt; use a \
+                    classic Mac Finder for those disks. Use Save As and test the result in your intended classic Mac. \
                     Save replaces the opened image after confirmation; Save As creates a new image. \
                     Damaged recovery images and Disk Copy images with sector tags are read-only.
                     """)
@@ -1319,6 +1384,7 @@ private struct ImageWindow: View {
                     Button("Write to floppy...") { appDelegate.writeFocusedImageToFloppy(model) }
                         .disabled(!model.canWriteToFloppy || !appDelegate.physicalAccessEnabled || appDelegate.floppyDriveCount == 0)
                     Button("New folder...") { model.createFolder() }.disabled(!model.canCreateFolders)
+                    Button("Rebuild Desktop (Experimental)") { model.rebuildFinderDesktop() }.disabled(!model.canInsertFiles)
                     Button("Copy") { model.copySelection() }.disabled(model.selectedIDs.isEmpty)
                     Button("Paste") { model.pasteItems() }.disabled(!model.canInsertFiles)
                     if let id = model.selection, id != 2, model.selectedIDs.count == 1 {
@@ -1332,7 +1398,7 @@ private struct ImageWindow: View {
                 }
                 .scrollIndicators(.hidden)
                 if let volume = model.volume {
-                    Text(volume.volumeName).font(.title2)
+                    EditableVolumeName(model: model, name: volume.volumeName)
                     Text("\(volume.totalAllocationBlocks) allocation blocks; \(volume.freeAllocationBlocks) free.")
                         .font(.caption).foregroundStyle(.secondary)
                     ImageOutline(model: model, volume: volume)
@@ -1382,6 +1448,44 @@ private struct ImageWindow: View {
             .alert("MacFloppy", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
                 Button("OK") { model.error = nil }
             } message: { Text(model.error ?? "") }
+    }
+}
+
+private struct EditableVolumeName: View {
+    @ObservedObject var model: Model
+    let name: String
+    @State private var editing = false
+    @State private var value = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Group {
+            if editing {
+                TextField("Disk name", text: $value)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focused)
+                    .onSubmit { finish() }
+                    .onExitCommand { editing = false }
+                    .onChange(of: focused) { _, isFocused in
+                        if !isFocused && editing { finish() }
+                    }
+            } else {
+                Text(name)
+                    .onTapGesture(count: 2) {
+                        guard model.canEditFolders else { return }
+                        value = name
+                        editing = true
+                        focused = true
+                    }
+                    .help(model.canEditFolders ? "Double-click to rename the disk" : "Disk editing is unavailable")
+            }
+        }
+        .font(.title2)
+    }
+
+    private func finish() {
+        editing = false
+        model.renameVolume(value)
     }
 }
 

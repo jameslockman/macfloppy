@@ -88,7 +88,9 @@ func run(_ arguments: [String]) throws {
         try MediaIO.create(volume.data(for: entry, fork: parseFork(arguments[3])), at: url(arguments[4]))
     case "replace-fork":
         let replacement = try MediaIO.readFile(url(arguments[4]))
-        let data = try volume.replacingFork(id: parseID(arguments[2]), fork: parseFork(arguments[3]), with: replacement)
+        let fork = try parseFork(arguments[3])
+        let staged = try volume.replacingFork(id: parseID(arguments[2]), fork: fork, with: replacement)
+        let data = fork == .resource ? try HFSVolume(data: staged).synchronizingFinderDesktop(after: volume) : staged
         try MediaIO.create(data, at: url(arguments[5]))
         print("Created \(arguments[5]); original image and other fork are unchanged.")
     default: throw MediaError.message(usage)

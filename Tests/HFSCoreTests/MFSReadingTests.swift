@@ -4,6 +4,155 @@ import Darwin
 import FloppyIO
 
 final class MFSReadingTests: XCTestCase {
+    func testRenamingMFSItemsPreservesFinderComments() throws {
+        let blank = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
+        var volume = try HFSVolume(data: blank.addingFolder(name: "Folder"))
+        let folder = try XCTUnwrap(volume.entries.first { $0.name == "Folder" })
+        volume = try HFSVolume(data: volume.addingFiles([
+            HFSFileToImport(name: "Document", dataFork: Data([1]))
+        ], to: folder.id))
+        let desktop = try XCTUnwrap(volume.entries.first(where: \.isMFSFinderDesktop))
+        var fork = try ClassicResourceFork(data: volume.data(for: desktop, fork: .resource))
+        let commentType: UInt32 = 0x46434d54
+        let fileComment = Data([4, 116, 101, 115, 116])
+        var resource = try fork.addingResource(type: commentType, id: -18391,
+                                               name: Data("file".utf8), payload: fileComment)
+        fork = try ClassicResourceFork(data: resource)
+        resource = try fork.addingResource(type: commentType, id: -30760,
+                                           name: Data("folder".utf8), payload: Data([1, 120]))
+        volume = try HFSVolume(data: volume.replacingMFSFork(id: desktop.id, fork: .resource, with: resource,
+                                                             modifiedAt: Date(), allowDesktop: true))
+        let file = try XCTUnwrap(volume.entries.first { $0.name == "Document" })
+        volume = try HFSVolume(data: volume.changingItem(id: file.id, name: "Renamed"))
+        volume = try HFSVolume(data: volume.changingItem(id: folder.id, name: "Changed"))
+        let resultDesktop = try XCTUnwrap(volume.entries.first(where: \.isMFSFinderDesktop))
+        let result = try ClassicResourceFork(data: volume.data(for: resultDesktop, fork: .resource))
+        XCTAssertNil(result.resource(type: commentType, id: -18391))
+        XCTAssertNil(result.resource(type: commentType, id: -30760))
+        XCTAssertEqual(result.resource(type: commentType, id: -15395), fileComment)
+        XCTAssertEqual(result.name(type: commentType, id: -15395), Data("file".utf8))
+        XCTAssertEqual(result.resource(type: commentType, id: -3620), Data([1, 120]))
+        XCTAssertEqual(try XCTUnwrap(volume.entries.first { $0.name == "Renamed" }).parentID, folder.id)
+    }
+
+    func testRenamingMFSItemRejectsAmbiguousFinderComments() throws {
+        let blank = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
+        var volume = try HFSVolume(data: blank.addingFolder(name: "Folder"))
+        volume = try HFSVolume(data: volume.addingFiles([
+            HFSFileToImport(name: "Document", dataFork: Data([1])),
+            HFSFileToImport(name: "Other", dataFork: Data([2]))
+        ]))
+        let desktop = try XCTUnwrap(volume.entries.first(where: \.isMFSFinderDesktop))
+        var fork = try ClassicResourceFork(data: volume.data(for: desktop, fork: .resource))
+        var resource = try fork.addingResource(type: 0x46434d54, id: -30760, name: nil, payload: Data([1, 120]))
+        fork = try ClassicResourceFork(data: resource)
+        resource = try fork.addingResource(type: 0x46434d54, id: -15395, name: nil, payload: Data([1, 121]))
+        volume = try HFSVolume(data: volume.replacingMFSFork(id: desktop.id, fork: .resource, with: resource,
+                                                             modifiedAt: Date(), allowDesktop: true))
+        let folder = try XCTUnwrap(volume.entries.first { $0.name == "Folder" })
+        let document = try XCTUnwrap(volume.entries.first { $0.name == "Document" })
+        XCTAssertThrowsError(try volume.changingItem(id: folder.id, name: "Changed"))
+        XCTAssertThrowsError(try volume.changingItem(id: document.id, name: "Renamed"))
+    }
+
+    func testRenamingMFSItemPreservesOtherFinderComments() throws {
+        let blank = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
+        var volume = try HFSVolume(data: blank.addingFolder(name: "Folder"))
+        volume = try HFSVolume(data: volume.addingFiles([
+            HFSFileToImport(name: "Document", dataFork: Data([1]))
+        ]))
+        let desktop = try XCTUnwrap(volume.entries.first(where: \.isMFSFinderDesktop))
+        let fork = try ClassicResourceFork(data: volume.data(for: desktop, fork: .resource))
+        var resource = try fork.addingResource(type: 0x46434d54, id: 21098, name: nil, payload: Data([1, 120]))
+        let updatedFork = try ClassicResourceFork(data: resource)
+        resource = try updatedFork.addingResource(type: 0x46434d54, id: -18391, name: nil, payload: Data([1, 121]))
+        volume = try HFSVolume(data: volume.replacingMFSFork(id: desktop.id, fork: .resource, with: resource,
+                                                             modifiedAt: Date(), allowDesktop: true))
+        let document = try XCTUnwrap(volume.entries.first { $0.name == "Document" })
+        volume = try HFSVolume(data: volume.changingItem(id: document.id, name: "Renamed"))
+        let resultDesktop = try XCTUnwrap(volume.entries.first(where: \.isMFSFinderDesktop))
+        let result = try ClassicResourceFork(data: volume.data(for: resultDesktop, fork: .resource))
+        XCTAssertEqual(result.resource(type: 0x46434d54, id: 21098), Data([1, 120]))
+        XCTAssertEqual(result.resource(type: 0x46434d54, id: -15395), Data([1, 121]))
+    }
+
+    func testRenamingFinderCommentOnProvidedMFSImageWhenEnabled() throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_MFS_COMMENT_SAMPLE"] else {
+            throw XCTSkip("Set MACFLOPPY_MFS_COMMENT_SAMPLE to the MFS comment test image.")
+        }
+        let volume = try HFSVolume(data: Data(contentsOf: URL(fileURLWithPath: path)))
+        let document = try XCTUnwrap(volume.entries.first { $0.name == "Lido README NOW" })
+        let desktop = try XCTUnwrap(volume.entries.first(where: \.isMFSFinderDesktop))
+        let before = try ClassicResourceFork(data: volume.data(for: desktop, fork: .resource))
+        let comment = try XCTUnwrap(before.resource(type: 0x46434d54, id: -20883))
+        let otherComment = try XCTUnwrap(before.resource(type: 0x46434d54, id: 9062))
+        let renamed = try HFSVolume(data: volume.changingItem(id: document.id, name: "Read Me Right NOW"))
+        let renamedDesktop = try XCTUnwrap(renamed.entries.first(where: \.isMFSFinderDesktop))
+        let after = try ClassicResourceFork(data: renamed.data(for: renamedDesktop, fork: .resource))
+        XCTAssertEqual(after.resource(type: 0x46434d54, id: -9681), comment)
+        XCTAssertEqual(after.resource(type: 0x46434d54, id: 9062), otherComment)
+        XCTAssertNil(after.resource(type: 0x46434d54, id: -20883))
+        XCTAssertEqual(try XCTUnwrap(renamed.entries.first { $0.name == "Read Me Right NOW" }).parentID,
+                       document.parentID)
+    }
+
+    func testFinderDesktopNameIsCaseInsensitiveForFoldersAndProtection() throws {
+        let blank = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
+        let first = try HFSVolume(data: blank.addingFolder(name: "Folder"))
+        let folder = try XCTUnwrap(first.entries.first { $0.name == "Folder" })
+        let withFile = try HFSVolume(data: first.addingFiles([
+            HFSFileToImport(name: "Document", dataFork: Data([1]))
+        ], to: folder.id))
+        let desktop = try XCTUnwrap(withFile.entries.first(where: \.isMFSFinderDesktop))
+        var image = withFile.sectorData
+        image.replaceSubrange((desktop.catalogOffset + 51)..<(desktop.catalogOffset + 58),
+                              with: Data("Desktop".utf8))
+        let volume = try HFSVolume(data: image)
+        let renamedDesktop = try XCTUnwrap(volume.entries.first(where: \.isMFSFinderDesktop))
+        XCTAssertEqual(renamedDesktop.name, "Desktop")
+        XCTAssertEqual(try XCTUnwrap(volume.entries.first { $0.name == "Document" }).parentID, folder.id)
+        XCTAssertThrowsError(try volume.deletingItems(ids: [renamedDesktop.id]))
+        XCTAssertThrowsError(try volume.changingItem(id: renamedDesktop.id, name: "Other"))
+        XCTAssertThrowsError(try volume.replacingFork(id: renamedDesktop.id, fork: .resource, with: Data()))
+        let added = try HFSVolume(data: volume.addingFolder(name: "Another"))
+        XCTAssertNotNil(added.entries.first { $0.name == "Another" })
+        XCTAssertEqual(added.entries.filter(\.isMFSFinderDesktop).count, 1)
+    }
+
+    func testRenameMFSVolumeUpdatesFinderDiskRecordAndPreservesFiles() throws {
+        for capacity in [MFSFloppyCapacity.singleSided400K, .doubleSided800K] {
+            let blank = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Untitled", capacity: capacity))
+            let withFolder = try HFSVolume(data: blank.addingFolder(name: "Folder"))
+            let folder = try XCTUnwrap(withFolder.entries.first { $0.name == "Folder" })
+            let volume = try HFSVolume(data: withFolder.addingFiles([
+                HFSFileToImport(name: "Document", dataFork: Data([1]), resourceFork: Data([2]))
+            ], to: folder.id))
+            let output = try volume.renamingVolume("Renamed")
+            let result = try HFSVolume(data: output)
+            XCTAssertEqual(result.volumeName, "Renamed")
+            XCTAssertEqual(result.sectorData.prefix(1024), volume.sectorData.prefix(1024))
+            let file = try XCTUnwrap(result.entries.first { $0.name == "Document" })
+            XCTAssertEqual(file.parentID, folder.id)
+            XCTAssertEqual(try result.data(for: file), Data([1]))
+            XCTAssertEqual(try result.data(for: file, fork: .resource), Data([2]))
+            let desktop = try XCTUnwrap(result.entries.first { $0.name == "DeskTop" })
+            let fork = try ClassicResourceFork(data: result.data(for: desktop, fork: .resource))
+            let disk = try XCTUnwrap(fork.resource(type: 0x464f424a, id: 0))
+            XCTAssertEqual(try Binary(bytes: disk).name(94, maximum: 27), "Renamed")
+            XCTAssertEqual(fork.name(type: 0x464f424a, id: 0), Data("Renamed".utf8))
+            XCTAssertThrowsError(try volume.renamingVolume("bad:name"))
+            XCTAssertThrowsError(try volume.renamingVolume(String(repeating: "x", count: 28)))
+            XCTAssertThrowsError(try HFSVolume(data: Fixture.diskCopyImage(sectors: volume.sectorData, withTags: true)).renamingVolume("New"))
+            var locked = volume.sectorData
+            locked.put16(0x0080, at: 1034)
+            XCTAssertThrowsError(try HFSVolume(data: locked).renamingVolume("New"))
+            let diskCopy = try HFSVolume(data: Fixture.diskCopyImage(sectors: volume.sectorData))
+            let renamedCopy = try HFSVolume(data: diskCopy.renamingVolume("New"))
+            XCTAssertEqual(renamedCopy.imageFormat, .diskCopy42)
+            XCTAssertEqual(renamedCopy.volumeName, "New")
+        }
+    }
+
     func testRecoveryHidesDamagedMFSFileAndDisablesWrites() throws {
         let empty = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
         var image = try empty.addingFiles([

@@ -14,7 +14,7 @@ extension HFSVolume {
         guard !item.isDirectory, !item.isLocked else {
             throw HFSError.unsupported("select an unlocked MFS file")
         }
-        guard allowDesktop || !(item.name == "DeskTop" && item.fileTypeName == "FNDR" && item.creatorName == "ERIK") else {
+        guard allowDesktop || !item.isMFSFinderDesktop else {
             throw HFSError.unsupported("Finder's DeskTop metadata cannot be replaced directly")
         }
         guard replacement.count <= sectorData.count else { throw HFSError.unsupported("replacement fork exceeds image size") }

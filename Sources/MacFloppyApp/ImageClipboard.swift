@@ -53,7 +53,8 @@ extension Model {
         Task {
             do {
                 let result = try await Task.detached {
-                    let image = try volume.addingCopiedItems(items(), to: destination)
+                    let staged = try volume.addingCopiedItems(items(), to: destination)
+                    let image = try HFSVolume(data: staged).synchronizingFinderDesktop(after: volume)
                     let copy = try HFSVolume(data: image)
                     return (image, copy, ImageIconCatalog(volume: copy))
                 }.value
