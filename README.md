@@ -5,6 +5,10 @@ Macintosh floppy disk images. Browse and edit HFS and MFS images, preserve
 classic data and resource forks, and export files to macOS. Changes to an open
 image are staged in memory until you save them.
 
+Watch a video about it on YouTube
+
+[![Introducing MacFloppy](https://img.youtube.com/vi/3kPDBa_9yak/0.jpg)](https://www.youtube.com/watch?v=3kPDBa_9yak)
+
 ## Installing MacFloppy
 
 MacFloppy requires macOS 15.4 or later on an Apple Silicon or Intel Mac.
