@@ -5,11 +5,28 @@ public enum HFSImageFormat: String, Sendable {
     case diskCopy42 = "Disk Copy 4.2"
 }
 
+public struct DiskImageInspection: Sendable {
+    public let format: HFSImageFormat
+    public let hasData: Bool
+    public let hasMacintoshSignature: Bool
+
+    public init(data: Data) throws {
+        let image = try DiskImage(data: data)
+        guard image.sectors.count >= 2048, image.sectors.count <= HFSVolume.maximumImageSize else {
+            throw HFSError.unsupported("sector data must be between 2 KiB and 32 MiB")
+        }
+        let signature = try Binary(bytes: image.sectors).u16(1024)
+        format = image.format
+        hasData = image.sectors.contains { $0 != 0 }
+        hasMacintoshSignature = signature == 0x4244 || signature == 0xd2d7
+    }
+}
+
 struct DiskImage: Sendable {
     let format: HFSImageFormat
     let sectors: Data
     private let header: Data
-    private let tags: Data
+    let tags: Data
 
     var supportsForkReplacement: Bool { tags.isEmpty }
 
@@ -28,13 +45,20 @@ struct DiskImage: Sendable {
             let size = Int(try reader.u32(64))
             let tagSize = Int(try reader.u32(68))
             let encoding = Int(try reader.u8(80))
+            let diskFormat = try reader.u8(81)
             let capacities = [409_600, 819_200, 737_280, 1_474_560]
-            guard capacities.indices.contains(encoding), size == capacities[encoding] else {
+            let twiggy = encoding == 0x54 && size == 871_424 && diskFormat == 1
+            guard twiggy || (capacities.indices.contains(encoding) && size == capacities[encoding]) else {
                 throw HFSError.invalid("Disk Copy 4.2 disk encoding and data size disagree")
             }
-            guard tagSize == 0 || tagSize == size / 512 * 12,
-                  data.count == 84 + size + tagSize else {
+            let expected = 84 + size + tagSize
+            guard (twiggy ? tagSize == size / 512 * 12 : (tagSize == 0 || tagSize == size / 512 * 12)),
+                  data.count >= expected else {
                 throw HFSError.invalid("Disk Copy 4.2 data/tag lengths do not match the file (\(data.count) bytes)")
+            }
+            let padding = data.count - expected
+            guard padding == 0 || (twiggy && padding <= 1023 && data.suffix(padding).allSatisfy({ $0 == 0x1a })) else {
+                throw HFSError.invalid("Disk Copy 4.2 image has unexpected trailing data")
             }
             let sectors = try reader.data(84, size)
             let tags = try reader.data(84 + size, tagSize)

@@ -3,7 +3,8 @@
 MacFloppy is a macOS app and command-line utility for working with classic
 Macintosh floppy disk images. Browse and edit HFS and MFS images, preserve
 classic data and resource forks, and export files to macOS. Changes to an open
-image are staged in memory until you save them.
+image are staged in memory until you save them. Supported tagged Lisa OS 1, 2 and 3
+images and Pascal filesystem images can be browsed and exported read-only.
 
 ## Installing MacFloppy
 
@@ -55,7 +56,10 @@ floppies generally mount using macOS's own support.
 | Raw, unpartitioned classic HFS | Yes, up to 32 MiB | Yes, when clean and unlocked | 1.44 MB or 800K |
 | Raw 400K or 800K MFS | Yes | Yes, when unlocked | 400K or 800K |
 | Uncompressed Disk Copy 4.2 (DC42), containing supported HFS or MFS | Yes | Yes, if no sector tags and the filesystem permits edits | No; new images are raw |
-| DC42 with sector tags | Yes | No; tags are preserved by refusing edits | No |
+| DC42 with sector tags, containing supported HFS or MFS | Yes | No; tags are preserved by refusing edits | No |
+| Tagged 400K DC42 containing Lisa OS 2 or 3 | Browse and export raw file bytes | No | No |
+| Tagged Twiggy DC42 containing Lisa OS 1 | Browse and export raw file bytes | No | No |
+| Block-ordered raw or DC42 Pascal filesystem, including MacWorks 3.0 Boot | Browse and export raw file bytes | No | No |
 
 Image contents, not extensions, determine the format when opening. A DC42
 image has an 84-byte header and may contain sector tags; its lengths and
@@ -67,6 +71,18 @@ Names use Mac Roman. HFS dates are interpreted as seconds since 1904 in UTC;
 the original historical local time zone cannot be inferred. Some unusual or
 damaged filesystem structures cannot be opened, including an extents-overflow
 tree that needs its own overflow extents.
+
+Lisa support is limited to tagged Twiggy OS 1 and 400K microfloppy OS 2/3
+images with supported file maps and catalog structures. Lisa OS 1 pipe and
+event-channel entries are omitted with a warning; they are not regular files.
+ProFile images are not supported.
+MacWorks Plus Boot has data but no supported filesystem has been identified;
+MacFloppy displays an explanatory message rather than a file list. An
+unrecognized filesystem is not proof that the disk contains no filesystem.
+Some Pascal Workshop images use a DC42 geometry that is not supported.
+MacFloppy does not create bootable disks or access physical Lisa floppies;
+standard USB drives cannot read their GCR format. The filesystem
+implementation was informed by the [lisafs reference](https://github.com/eschaton/lisafs).
 
 ## Open and create images
 
@@ -130,6 +146,16 @@ Previews do not change forks or assign custom Finder icons.
 - **Export files...** exports a volume to a new macOS folder. Drag items to
   Finder to export individual files or folders. Export and import handle data
   forks, resource forks, Finder information and dates where supported.
+
+For Lisa and Pascal images, **Export files...** exports the entire volume into a new
+folder. Select files or folders in the list and choose **Export selected...**
+to export just those items into a new folder; Command-click selects multiple
+items, and selected folders include their contents. Selected items are placed
+at the output folder's root. You can also drag files or folders to Finder.
+Exports preserve raw file bytes, but do not convert filesystem-specific text files or
+preserve Lisa or Pascal metadata. Slashes in names become colons; conflicting
+output names cause export to fail without overwriting existing files. Dragging
+these items directly into another MacFloppy image is not supported.
 
 Edits remain in memory. **Save** asks for confirmation before replacing the
 opened image; **Save As...** creates a new file and preserves the original.
@@ -199,6 +225,10 @@ replacement requires the original length; MFS can resize. The CLI parses
 strictly rather than using the app's recovery dialog. Its `inspect` command
 currently describes MFS as read-only, although `replace-fork` supports
 eligible MFS images.
+
+For Lisa images, `inspect`, `list`, and `extract` are read-only; `extract`
+exports raw Lisa bytes, and fork operations are unavailable. List IDs are
+synthetic and are not Lisa filesystem IDs.
 
 ### Physical media
 
@@ -396,7 +426,8 @@ For a signed, notarized release artifact:
    signed app to Apple, waits for an **Accepted** result, staples and validates
    the ticket on the `.app`, then assesses it with Gatekeeper. The final
    distributable is `.build/release/MacFloppy-<version>.zip`, also copied to
-   `release/MacFloppy-<version>.zip`. Existing output files are never
+   `release/MacFloppy-<version>.zip`. An existing ZIP in `.build/release/`
+   can be replaced; an existing distribution ZIP in `release/` is never
    overwritten. The release workflow
    does not export the intermediate, unnotarized build to `release/`.
 
@@ -424,3 +455,5 @@ damaged-media cases remain conservatively unsupported.
   existing MFS folders and comments where supported. Unsupported or ambiguous
   cases are refused rather than silently changing the staged image.
 - Improved preservation of supported Finder comments when renaming MFS items.
+- Browse and extract files from supported tagged Lisa OS 1/2/3 and Pascal images,
+  including the MacWorks 3.0 boot disk.

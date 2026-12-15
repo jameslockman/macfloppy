@@ -14,6 +14,12 @@ private struct PreparedImage: Sendable {
     let catalogRepair: Bool
 }
 
+private enum OpenedImage: Sendable {
+    case macintosh(PreparedImage)
+    case readOnly(any ReadOnlyDiskVolume)
+    case unrecognized(DiskImageInspection)
+}
+
 private enum PhysicalWriteBackup {
     case file(URL)
     case skip
@@ -46,6 +52,9 @@ private enum PhysicalWriteBackup {
 @MainActor
 final class Model: ObservableObject {
     @Published var volume: HFSVolume?
+    @Published var readOnlyVolume: (any ReadOnlyDiskVolume)?
+    @Published var unrecognizedImage: DiskImageInspection?
+    @Published var selectedReadOnlyIDs: Set<Int> = []
     @Published var source: URL?
     @Published var selection: UInt32? {
         didSet { selectedIDs = selection.flatMap { $0 == 2 ? nil : $0 }.map { [$0] } ?? [] }
@@ -53,7 +62,7 @@ final class Model: ObservableObject {
     @Published var selectedIDs: Set<UInt32> = []
     @Published var busy = false
     @Published var error: String?
-    @Published var status = "Open a raw or Disk Copy 4.2 HFS or 400K/800K MFS image to inspect or export it."
+    @Published var status = "Open an HFS, MFS, Pascal or supported Lisa OS image to inspect or export it."
     @Published var icons: [UInt32: NSImage] = [:]
     @Published var thumbnailIDs: Set<UInt32> = []
     @Published var iconDiagnostics: [UInt32: String] = [:]
@@ -88,6 +97,14 @@ final class Model: ObservableObject {
         alert.alertStyle = .warning
         alert.messageText = "Opened damaged image read-only"
         alert.informativeText = "The following items or regions could not be verified and may be hidden. Other file contents are not guaranteed intact. Export accessible files to a separate location; edits and saving are disabled.\n\n" + warnings.joined(separator: "\n")
+        alert.addButton(withTitle: "Continue")
+        alert.runModal()
+    }
+    var showReadOnlyWarnings: ([String]) -> Void = { warnings in
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Some Lisa objects are not displayed"
+        alert.informativeText = warnings.joined(separator: "\n")
         alert.addButton(withTitle: "Continue")
         alert.runModal()
     }
@@ -159,7 +176,7 @@ final class Model: ObservableObject {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.message = "Choose a raw or Disk Copy 4.2 HFS or 400K/800K MFS image (.img, .image, etc.)."
+        panel.message = "Choose an HFS, MFS, Pascal or supported Lisa OS disk image."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         openImage(at: url)
     }
@@ -202,8 +219,12 @@ final class Model: ObservableObject {
         status = "Opening \(url.lastPathComponent)..."
         Task {
             do {
-                let result = try await Task.detached { () -> PreparedImage in
+                let opened = try await Task.detached { () -> OpenedImage in
                     let image = try capturedImage ?? MediaIO.readImage(url)
+                    let inspection = try DiskImageInspection(data: image)
+                    if LisaVolume.recognizes(image) { return .readOnly(try LisaVolume(data: image)) }
+                    if PascalVolume.recognizes(image) { return .readOnly(try PascalVolume(data: image)) }
+                    if !inspection.hasMacintoshSignature { return .unrecognized(inspection) }
                     let original: HFSVolume
                     do {
                         original = try HFSVolume(data: image)
@@ -212,8 +233,8 @@ final class Model: ObservableObject {
                         do {
                             let repaired = try HFSVolume.repairingCatalogLeafOffsets(in: image)
                             let volume = try HFSVolume(data: repaired)
-                            return PreparedImage(volume: volume, catalog: ImageIconCatalog(volume: volume),
-                                                 image: repaired, saved: image, legacyRepair: false, catalogRepair: true)
+                            return .macintosh(PreparedImage(volume: volume, catalog: ImageIconCatalog(volume: volume),
+                                                 image: repaired, saved: image, legacyRepair: false, catalogRepair: true))
                         } catch {
                             throw MediaError.message("""
                                 B-tree record boundaries are damaged. Offset repair refused:
@@ -228,21 +249,59 @@ final class Model: ObservableObject {
                     } catch {
                         let recovered = try HFSVolume(data: image, recovering: true)
                         guard !recovered.recoveryWarnings.isEmpty else { throw error }
-                        return PreparedImage(volume: recovered, catalog: ImageIconCatalog(volume: recovered),
-                                             image: image, saved: image, legacyRepair: false, catalogRepair: false)
+                        return .macintosh(PreparedImage(volume: recovered, catalog: ImageIconCatalog(volume: recovered),
+                                             image: image, saved: image, legacyRepair: false, catalogRepair: false))
                     }
                     let repaired = try original.repairingLegacyBlankImageMetadata()
                     let volume = try repaired.map { try HFSVolume(data: $0) } ?? original
-                    return PreparedImage(volume: volume, catalog: ImageIconCatalog(volume: volume),
+                    return .macintosh(PreparedImage(volume: volume, catalog: ImageIconCatalog(volume: volume),
                                          image: repaired ?? image, saved: image,
-                                         legacyRepair: repaired != nil, catalogRepair: false)
+                                         legacyRepair: repaired != nil, catalogRepair: false))
                 }.value
+                guard case .macintosh(let result) = opened else {
+                    volume = nil
+                    readOnlyVolume = nil
+                    unrecognizedImage = nil
+                    selectedReadOnlyIDs = []
+                    source = url
+                    selection = nil
+                    selectedIDs = []
+                    imageData = nil
+                    savedImageData = nil
+                    hasUnsavedChanges = false
+                    requiresSaveAs = false
+                    documentID = UUID()
+                    icons = [:]
+                    thumbnailIDs = []
+                    iconDiagnostics = [:]
+                    switch opened {
+                    case .readOnly(let disk):
+                        readOnlyVolume = disk
+                        status = "Opened \(disk.formatDescription) (read-only). Export preserves raw file bytes; the image remains unchanged."
+                        if !disk.warnings.isEmpty {
+                            status += " \(disk.warnings.joined(separator: " "))"
+                            showReadOnlyWarnings(disk.warnings)
+                        }
+                    case .unrecognized(let inspection):
+                        unrecognizedImage = inspection
+                        status = inspection.hasData
+                            ? "This disk contains data, but no supported filesystem was recognized. There are no files to display."
+                            : "The disk's sector data is blank; no filesystem was recognized."
+                    case .macintosh:
+                        break
+                    }
+                    busy = false
+                    return
+                }
                 if result.catalogRepair && !confirmCatalogRepair() {
                     status = "Repair cancelled; the original image is unchanged."
                     busy = false
                     return
                 }
                 if !result.volume.recoveryWarnings.isEmpty { showRecoveryWarnings(result.volume.recoveryWarnings) }
+                readOnlyVolume = nil
+                unrecognizedImage = nil
+                selectedReadOnlyIDs = []
                 volume = result.volume
                 source = url
                 selection = nil
@@ -337,6 +396,9 @@ final class Model: ObservableObject {
                     }
                     return (volume: volume, catalog: ImageIconCatalog(volume: volume), image: image)
                 }.value
+                readOnlyVolume = nil
+                unrecognizedImage = nil
+                selectedReadOnlyIDs = []
                 volume = result.volume
                 physicalDisk = nil
                 source = destination
@@ -919,6 +981,23 @@ final class Model: ObservableObject {
     }
 
     func exportFiles() {
+        if let readOnlyVolume {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = readOnlyVolume.name
+            panel.message = "Choose a NEW folder for raw file bytes. Filesystem-specific metadata is not exported."
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            busy = true
+            Task {
+                do {
+                    try await Task.detached { try ReadOnlyExport.export(readOnlyVolume, to: url) }.value
+                    status = "Exported raw file bytes to \(url.path)"
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } catch { self.error = String(describing: error) }
+                busy = false
+            }
+
+            return
+        }
         guard let volume else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = volume.volumeName
@@ -929,6 +1008,24 @@ final class Model: ObservableObject {
             do {
                 try await Task.detached { try HFSExport.export(volume, to: url) }.value
                 status = "Exported to \(url.path)"
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+
+    func exportSelectedReadOnlyFiles() {
+        guard let readOnlyVolume, !selectedReadOnlyIDs.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(readOnlyVolume.name) Selection"
+        panel.message = "Choose a NEW folder for the selected items and their contents."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let ids = selectedReadOnlyIDs
+        busy = true
+        Task {
+            do {
+                try await Task.detached { try ReadOnlyExport.exportItems(readOnlyVolume, ids: ids, to: url) }.value
+                status = "Exported selected items to \(url.path)"
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             } catch { self.error = String(describing: error) }
             busy = false
@@ -1300,6 +1397,14 @@ private struct MacFloppyHelp: View {
                     classic Mac Finder for those disks. Use Save As and test the result in your intended classic Mac. \
                     Save replaces the opened image after confirmation; Save As creates a new image. \
                     Damaged recovery images and Disk Copy images with sector tags are read-only.
+
+                    Pascal filesystem images, tagged Lisa OS 1 Twiggy images, and tagged 400K \
+                    Lisa OS 2 and 3 Disk Copy images \
+                    can be browsed and exported read-only. Export files creates a new folder containing \
+                    raw file bytes. Filesystem-specific metadata and text formatting are not converted. Select files or folders \
+                    and choose Export selected, or drag them to Finder. Command-click selects multiple \
+                    items. Dragging these items directly into another MacFloppy image, disk editing \
+                    and bootable-disk creation are not supported.
                     """)
                 section("USB floppy setup", """
                     Install the signed, notarized app in Applications. Enable USB floppy access in \
@@ -1370,7 +1475,11 @@ private struct ImageWindow: View {
                         if appDelegate.physicalAccessEnabled { appDelegate.disablePhysicalAccess() }
                         else { appDelegate.enablePhysicalAccess() }
                     }
-                    Button("Export files...", action: model.exportFiles).disabled(model.volume == nil)
+                    Button("Export files...", action: model.exportFiles).disabled(model.volume == nil && model.readOnlyVolume == nil)
+                    if model.readOnlyVolume != nil {
+                        Button("Export selected...", action: model.exportSelectedReadOnlyFiles)
+                            .disabled(model.selectedReadOnlyIDs.isEmpty)
+                    }
                     Button("Add files or folders...", action: model.chooseFilesToInsert).disabled(!model.canInsertFiles)
                     if model.busy { ProgressView().controlSize(.small) }
                     Spacer()
@@ -1397,11 +1506,22 @@ private struct ImageWindow: View {
                   }
                 }
                 .scrollIndicators(.hidden)
-                if let volume = model.volume {
+                if let disk = model.readOnlyVolume {
+                    Text(disk.name).font(.title2)
+                    Text("\(disk.formatDescription) — read-only").font(.caption).foregroundStyle(.secondary)
+                    ReadOnlyOutline(model: model, volume: disk)
+                } else if let volume = model.volume {
                     EditableVolumeName(model: model, name: volume.volumeName)
                     Text("\(volume.totalAllocationBlocks) allocation blocks; \(volume.freeAllocationBlocks) free.")
                         .font(.caption).foregroundStyle(.secondary)
                     ImageOutline(model: model, volume: volume)
+                } else if let inspection = model.unrecognizedImage {
+                    ContentUnavailableView(
+                        inspection.hasData ? "Disk contains data" : "Blank sector data",
+                        systemImage: "externaldrive",
+                        description: Text("No supported filesystem was recognized; there are no files to display.")
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ContentUnavailableView {
                         VStack(spacing: 12) {
@@ -1417,14 +1537,17 @@ private struct ImageWindow: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 Text(model.status).font(.callout).textSelection(.enabled)
-                Text("Supported image files use a thumbnail of their data fork; other files use original classic icons when available. Previews do not modify either fork or assign Finder custom icons. Type and creator are original four-character codes.")
-                    .font(.caption).foregroundStyle(.secondary)
+                if model.volume != nil {
+                    Text("Supported image files use a thumbnail of their data fork; other files use original classic icons when available. Previews do not modify either fork or assign Finder custom icons. Type and creator are original four-character codes.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             .padding(20)
             .contentShape(Rectangle())
-            .background(rootTargeted && !model.busy && (model.volume == nil || model.canInsertFiles)
+            .background(rootTargeted && !model.busy && model.readOnlyVolume == nil && (model.volume == nil || model.canInsertFiles)
                         ? Color.accentColor.opacity(0.08) : Color.clear)
             .onDrop(of: [ImageDragPayload.type, UTType.fileURL.identifier], isTargeted: $rootTargeted) { providers in
+                if model.readOnlyVolume != nil { return false }
                 if model.volume == nil {
                     return model.receiveImageOpenDrop(providers) { url in
                         openWindow(id: "image", value: ImageWindowRequest(url: url))

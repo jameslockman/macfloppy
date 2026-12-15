@@ -66,6 +66,32 @@ final class ImagePromiseWriter: NSObject, NSFilePromiseProviderDelegate, Sendabl
     }
 }
 
+final class ReadOnlyPromiseWriter: NSObject, NSFilePromiseProviderDelegate, Sendable {
+    let volume: any ReadOnlyDiskVolume
+    let entry: ReadOnlyEntry
+
+    init(volume: any ReadOnlyDiskVolume, entry: ReadOnlyEntry) {
+        self.volume = volume
+        self.entry = entry
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        ReadOnlyExport.nativeName(for: entry)
+    }
+
+    nonisolated func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL,
+                                        completionHandler: @escaping (Error?) -> Void) {
+        do {
+            try ReadOnlyExport.exportItem(volume, id: entry.id, to: url)
+            completionHandler(nil)
+        } catch { completionHandler(error) }
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        OperationQueue()
+    }
+}
+
 extension Model {
     func imageDragOperation(for pasteboard: NSPasteboard) -> NSDragOperation {
         let type = NSPasteboard.PasteboardType(ImageDragPayload.type)

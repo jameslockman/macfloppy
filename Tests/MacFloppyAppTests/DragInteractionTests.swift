@@ -5,6 +5,175 @@ import HFSCore
 
 final class DragInteractionTests: XCTestCase {
     @MainActor
+    func testOpeningTwiggyImageAndDraggingFileWhenSampleProvided() async throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_TWIGGY_SAMPLE"] else {
+            throw XCTSkip("Set MACFLOPPY_TWIGGY_SAMPLE to the Lisa Office System I Twiggy image.")
+        }
+        _ = NSApplication.shared
+        let model = Model()
+        var presentedWarnings: [String] = []
+        model.showReadOnlyWarnings = { presentedWarnings = $0 }
+        model.openImage(at: URL(fileURLWithPath: path))
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        let volume = try XCTUnwrap(model.readOnlyVolume)
+        XCTAssertEqual(volume.formatDescription, "Lisa OS 1")
+        XCTAssertFalse(presentedWarnings.isEmpty)
+        XCTAssertEqual(presentedWarnings, volume.warnings)
+        XCTAssertTrue(model.status.contains(presentedWarnings[0]))
+        XCTAssertNil(model.volume)
+        XCTAssertFalse(model.canSave)
+        XCTAssertFalse(model.canInsertFiles)
+        XCTAssertFalse(model.canWriteToFloppy)
+
+        let file = try XCTUnwrap(volume.entries.first { !$0.isDirectory && $0.size > 0 })
+        let outline = NSOutlineView()
+        let coordinator = ReadOnlyOutline.Coordinator(model: model)
+        coordinator.outline = outline
+        outline.delegate = coordinator
+        outline.dataSource = coordinator
+        outline.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name")))
+        coordinator.update(volume: volume)
+        let node = try XCTUnwrap(coordinator.nodes[file.id])
+        let promise = try XCTUnwrap(coordinator.outlineView(outline, pasteboardWriterForItem: node) as? NSFilePromiseProvider)
+        let writer = try XCTUnwrap(promise.userInfo as? ReadOnlyPromiseWriter)
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: destination) }
+        var completed = false
+        writer.filePromiseProvider(promise, writePromiseTo: destination) { error in
+            XCTAssertNil(error)
+            completed = true
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(try Data(contentsOf: destination), try volume.data(for: file))
+    }
+
+    @MainActor
+    func testOpeningPascalImageAndDraggingFileWhenSampleProvided() async throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_PASCAL_SAMPLE"] else {
+            throw XCTSkip("Set MACFLOPPY_PASCAL_SAMPLE to the MacWorks 3.0 boot image.")
+        }
+        _ = NSApplication.shared
+        let model = Model()
+        model.openImage(at: URL(fileURLWithPath: path))
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        let volume = try XCTUnwrap(model.readOnlyVolume)
+        XCTAssertEqual(volume.formatDescription, "Pascal filesystem")
+        XCTAssertEqual(volume.entries.count, 11)
+        XCTAssertNil(model.volume)
+        XCTAssertFalse(model.canSave)
+        XCTAssertFalse(model.canInsertFiles)
+        XCTAssertFalse(model.canWriteToFloppy)
+        let entry = try XCTUnwrap(volume.entries.first { $0.name == "REVC/STUB.OBJ" })
+        let outline = NSOutlineView()
+        let coordinator = ReadOnlyOutline.Coordinator(model: model)
+        coordinator.outline = outline
+        outline.delegate = coordinator
+        outline.dataSource = coordinator
+        outline.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name")))
+        coordinator.update(volume: volume)
+        let node = try XCTUnwrap(coordinator.nodes[entry.id])
+        let promise = try XCTUnwrap(coordinator.outlineView(outline, pasteboardWriterForItem: node) as? NSFilePromiseProvider)
+        let writer = try XCTUnwrap(promise.userInfo as? ReadOnlyPromiseWriter)
+        XCTAssertEqual(writer.filePromiseProvider(promise, fileNameForType: promise.fileType), "REVC:STUB.OBJ")
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: destination) }
+        var completed = false
+        writer.filePromiseProvider(promise, writePromiseTo: destination) { error in
+            XCTAssertNil(error)
+            completed = true
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(try Data(contentsOf: destination), try volume.data(for: entry))
+    }
+
+    @MainActor
+    func testOpeningUnrecognizedDiskShowsDataWithoutEnablingOperations() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var bytes = Data(repeating: 0, count: 409_600)
+        bytes[0] = 1
+        try bytes.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let model = Model()
+        model.volume = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Previous"))
+        model.openImage(at: url)
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertNil(model.volume)
+        XCTAssertNil(model.readOnlyVolume)
+        XCTAssertEqual(model.unrecognizedImage?.hasData, true)
+        XCTAssertTrue(model.status.contains("contains data"))
+        XCTAssertFalse(model.canSave)
+        XCTAssertFalse(model.canInsertFiles)
+        XCTAssertFalse(model.canWriteToFloppy)
+    }
+
+    @MainActor
+    func testOpeningLisaImageIsReadOnlyWhenSampleProvided() async throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_SAMPLE"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_SAMPLE to a tagged Lisa OS 2/3 sample.")
+        }
+        let model = Model()
+        model.volume = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Previous"))
+        model.selectedReadOnlyIDs = [123]
+        model.openImage(at: URL(fileURLWithPath: path))
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertNotNil(model.readOnlyVolume)
+        XCTAssertTrue(model.selectedReadOnlyIDs.isEmpty)
+        XCTAssertNil(model.volume)
+        XCTAssertFalse(model.canSave)
+        XCTAssertFalse(model.canInsertFiles)
+        XCTAssertFalse(model.canWriteToFloppy)
+        XCTAssertTrue(model.status.contains("read-only"))
+    }
+
+    @MainActor
+    func testLisaFilePromiseWhenSampleProvided() throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_SAMPLE"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_SAMPLE to a tagged Lisa OS 2/3 sample.")
+        }
+        _ = NSApplication.shared
+        let volume = try LisaVolume(data: Data(contentsOf: URL(fileURLWithPath: path)))
+        let file = try XCTUnwrap(volume.entries.first { !$0.isDirectory })
+        let model = Model()
+        model.readOnlyVolume = volume
+        let outline = NSOutlineView()
+        let coordinator = ReadOnlyOutline.Coordinator(model: model)
+        coordinator.outline = outline
+        outline.delegate = coordinator
+        outline.dataSource = coordinator
+        outline.allowsMultipleSelection = true
+        outline.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name")))
+        coordinator.update(volume: volume)
+        let node = try XCTUnwrap(coordinator.nodes[file.id])
+        outline.selectRowIndexes(IndexSet(integer: outline.row(forItem: node)), byExtendingSelection: false)
+        XCTAssertEqual(model.selectedReadOnlyIDs, [file.id])
+        let promise = try XCTUnwrap(coordinator.outlineView(outline, pasteboardWriterForItem: node) as? NSFilePromiseProvider)
+        let writer = try XCTUnwrap(promise.userInfo as? ReadOnlyPromiseWriter)
+        XCTAssertEqual(promise.fileType, "public.data")
+        let name = writer.filePromiseProvider(promise, fileNameForType: promise.fileType)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = directory.appendingPathComponent(name)
+        var completed = false
+        writer.filePromiseProvider(promise, writePromiseTo: output) { error in
+            XCTAssertNil(error)
+            completed = true
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(try Data(contentsOf: output), try volume.data(for: file))
+        writer.filePromiseProvider(promise, writePromiseTo: output) { error in
+            XCTAssertNotNil(error)
+        }
+        XCTAssertEqual(try Data(contentsOf: output), try volume.data(for: file))
+        model.busy = true
+        XCTAssertNil(coordinator.outlineView(outline, pasteboardWriterForItem: node))
+    }
+
+    @MainActor
     func testRebuildDesktopStagesChangesAndFailureIsAtomic() async throws {
         let model = Model()
         model.volume = try HFSVolume(data: HFSVolume.blankMFSImage(name: "Disk"))
