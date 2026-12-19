@@ -16,7 +16,7 @@ private struct PreparedImage: Sendable {
 
 private enum OpenedImage: Sendable {
     case macintosh(PreparedImage)
-    case readOnly(any ReadOnlyDiskVolume)
+    case readOnly(any ReadOnlyDiskVolume, Data)
     case unrecognized(DiskImageInspection)
 }
 
@@ -53,8 +53,23 @@ private enum PhysicalWriteBackup {
 final class Model: ObservableObject {
     @Published var volume: HFSVolume?
     @Published var readOnlyVolume: (any ReadOnlyDiskVolume)?
+    @Published var lisaDesktopVolume: LisaDesktopVolume?
+    @Published var showsLisaDesktop = true {
+        didSet {
+            if oldValue != showsLisaDesktop { selectedReadOnlyIDs = [] }
+        }
+    }
     @Published var unrecognizedImage: DiskImageInspection?
     @Published var selectedReadOnlyIDs: Set<Int> = []
+    var displayedReadOnlyVolume: (any ReadOnlyDiskVolume)? {
+        if showsLisaDesktop, let lisaDesktopVolume { return lisaDesktopVolume }
+        return readOnlyVolume
+    }
+    var canExportReadOnlySelection: Bool {
+        guard let disk = displayedReadOnlyVolume, !selectedReadOnlyIDs.isEmpty else { return false }
+        let available = Set(disk.entries.filter(\.isExtractable).map(\.id))
+        return selectedReadOnlyIDs.isSubset(of: available)
+    }
     @Published var source: URL?
     @Published var selection: UInt32? {
         didSet { selectedIDs = selection.flatMap { $0 == 2 ? nil : $0 }.map { [$0] } ?? [] }
@@ -68,6 +83,7 @@ final class Model: ObservableObject {
     @Published var iconDiagnostics: [UInt32: String] = [:]
     @Published var hasUnsavedChanges = false
     private var imageData: Data?
+    var lisaImageData: Data? { readOnlyVolume is LisaVolume ? imageData : nil }
     private var savedImageData: Data?
     private var requiresSaveAs = false
     private(set) var documentID = UUID()
@@ -109,9 +125,57 @@ final class Model: ObservableObject {
         alert.runModal()
     }
 
+    private var canSaveLisaImage: Bool {
+        guard let lisa = readOnlyVolume as? LisaVolume else { return false }
+        return [2, 3].contains(lisa.version) && lisaDesktopVolume != nil
+    }
+
+    private var canSavePascalImage: Bool {
+        guard let pascal = readOnlyVolume as? PascalVolume else { return false }
+        return pascal.supportsEditing && imageData != nil
+    }
+
+    var lisaEditingStatusDescription: String {
+        canSaveLisaImage ? "document editing supported" : "read-only"
+    }
+
+    var canEditPascalFiles: Bool {
+        !busy && physicalDisk == nil && canSavePascalImage
+    }
+
+    var canEditLisaDesktop: Bool {
+        !busy && physicalDisk == nil && showsLisaDesktop && canSaveLisaImage && imageData != nil
+    }
+
+    var canCreateLisaDeserializedCopy: Bool {
+        !busy && physicalDisk == nil && lisaImageData.map(LisaApplicationDiskDeserializer.canDeserialize) == true
+    }
+
     var canSave: Bool {
         !busy && hasUnsavedChanges && source != nil && !requiresSaveAs
-            && volume?.recoveryWarnings.isEmpty == true && physicalDisk?.present != false
+            && (volume?.recoveryWarnings.isEmpty == true || canSaveLisaImage || canSavePascalImage)
+            && physicalDisk?.present != false
+    }
+
+    var canSaveAs: Bool {
+        !busy && imageData != nil &&
+            (volume?.recoveryWarnings.isEmpty == true || canSaveLisaImage || canSavePascalImage)
+    }
+
+    var canCopySelection: Bool {
+        if volume != nil { return !busy && !selectedIDs.isEmpty }
+        if readOnlyVolume is PascalVolume { return !busy && !selectedReadOnlyIDs.isEmpty }
+        return canDeleteSelection
+    }
+
+    var canDeleteSelection: Bool {
+        if canInsertFiles { return !selectedIDs.isEmpty }
+        guard canEditLisaDesktop, let desktop = lisaDesktopVolume,
+              !selectedReadOnlyIDs.isEmpty else { return false }
+        return selectedReadOnlyIDs.allSatisfy {
+            guard let icon = desktop.icons[$0], case .document = icon else { return false }
+            return true
+        }
     }
 
     var canWriteToFloppy: Bool {
@@ -131,13 +195,13 @@ final class Model: ObservableObject {
     }
 
     var canInsertFiles: Bool {
-        !busy && ((volume?.cleanlyUnmounted == true && volume?.supportsForkReplacement == true)
-                  || volume?.supportsMFSForkReplacement == true)
+        canEditPascalFiles || (!busy && ((volume?.cleanlyUnmounted == true && volume?.supportsForkReplacement == true)
+                  || volume?.supportsMFSForkReplacement == true))
     }
-    var canEditFolders: Bool { canInsertFiles }
-    var canCreateFolders: Bool { canInsertFiles }
+    var canEditFolders: Bool { canInsertFiles && volume != nil }
+    var canCreateFolders: Bool { canInsertFiles && volume != nil }
     var canReplaceFork: Bool {
-        !busy && (canInsertFiles || volume?.supportsMFSForkReplacement == true)
+        !busy && volume != nil && (canInsertFiles || volume?.supportsMFSForkReplacement == true)
     }
 
     var insertionDirectory: HFSEntry? {
@@ -222,8 +286,8 @@ final class Model: ObservableObject {
                 let opened = try await Task.detached { () -> OpenedImage in
                     let image = try capturedImage ?? MediaIO.readImage(url)
                     let inspection = try DiskImageInspection(data: image)
-                    if LisaVolume.recognizes(image) { return .readOnly(try LisaVolume(data: image)) }
-                    if PascalVolume.recognizes(image) { return .readOnly(try PascalVolume(data: image)) }
+                    if LisaVolume.recognizes(image) { return .readOnly(try LisaVolume(data: image), image) }
+                    if PascalVolume.recognizes(image) { return .readOnly(try PascalVolume(data: image), image) }
                     if !inspection.hasMacintoshSignature { return .unrecognized(inspection) }
                     let original: HFSVolume
                     do {
@@ -261,6 +325,8 @@ final class Model: ObservableObject {
                 guard case .macintosh(let result) = opened else {
                     volume = nil
                     readOnlyVolume = nil
+                    lisaDesktopVolume = nil
+                    showsLisaDesktop = true
                     unrecognizedImage = nil
                     selectedReadOnlyIDs = []
                     source = url
@@ -275,12 +341,31 @@ final class Model: ObservableObject {
                     thumbnailIDs = []
                     iconDiagnostics = [:]
                     switch opened {
-                    case .readOnly(let disk):
+                    case .readOnly(let disk, let image):
                         readOnlyVolume = disk
                         status = "Opened \(disk.formatDescription) (read-only). Export preserves raw file bytes; the image remains unchanged."
-                        if !disk.warnings.isEmpty {
-                            status += " \(disk.warnings.joined(separator: " "))"
-                            showReadOnlyWarnings(disk.warnings)
+                        var warnings = disk.warnings
+                        if let lisa = disk as? LisaVolume {
+                            imageData = image
+                            savedImageData = image
+                            do {
+                                lisaDesktopVolume = try LisaDesktopVolume(volume: lisa)
+                                if [2, 3].contains(lisa.version), lisaDesktopVolume != nil {
+                                    status = "Opened Lisa OS \(lisa.version). Document editing is supported; edits remain in memory until saved."
+                                }
+                            } catch {
+                                warnings.append("Office Desktop catalog could not be read; raw files remain available: \(error)")
+                            }
+                        } else if let pascal = disk as? PascalVolume, pascal.supportsEditing {
+                            imageData = image
+                            savedImageData = image
+                            status = "Opened Pascal filesystem. File copy, paste and import are supported; edits remain in memory until saved."
+                        } else if disk is PascalVolume {
+                            status = "Opened Pascal filesystem (tagged image). It remains export-only because sector tags cannot be safely rebuilt."
+                        }
+                        if !warnings.isEmpty {
+                            status += " \(warnings.joined(separator: " "))"
+                            showReadOnlyWarnings(warnings)
                         }
                     case .unrecognized(let inspection):
                         unrecognizedImage = inspection
@@ -300,6 +385,7 @@ final class Model: ObservableObject {
                 }
                 if !result.volume.recoveryWarnings.isEmpty { showRecoveryWarnings(result.volume.recoveryWarnings) }
                 readOnlyVolume = nil
+                lisaDesktopVolume = nil
                 unrecognizedImage = nil
                 selectedReadOnlyIDs = []
                 volume = result.volume
@@ -348,14 +434,18 @@ final class Model: ObservableObject {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "Untitled.img"
         panel.message = urls.isEmpty
-            ? "Create a NEW blank, nonbootable disk image. Existing files are never overwritten."
-            : "Create a NEW nonbootable disk image containing the dropped files and folders. Existing files are never overwritten."
+            ? "Create a NEW blank, nonbootable disk image. Pascal volume names must be 1 to 7 Mac Roman characters. Existing files are never overwritten."
+            : "Create a NEW nonbootable disk image. HFS/MFS accept dropped files and folders; Lisa OS accepts MacFloppy Lisa document packages. Pascal images must be created empty."
         let nameField = NSTextField(string: "Untitled")
         nameField.placeholderString = "Volume name"
         nameField.setAccessibilityLabel("Volume name")
         nameField.frame = NSRect(x: 0, y: 38, width: 280, height: 24)
         let capacityPicker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 280, height: 26), pullsDown: false)
-        capacityPicker.addItems(withTitles: ["HFS - 1.44 MB", "HFS - 800K", "MFS - 400K", "MFS - 800K"])
+        capacityPicker.addItems(withTitles: [
+            "HFS - 1.44 MB", "HFS - 800K", "MFS - 400K", "MFS - 800K",
+            "Lisa OS 2.0 - 400K", "Lisa OS 3.1 - 400K",
+            "Pascal - 400K", "Pascal - 800K"
+        ])
         capacityPicker.selectItem(at: 0)
         capacityPicker.setAccessibilityLabel("Image format and capacity")
         let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 280, height: 65))
@@ -378,6 +468,47 @@ final class Model: ObservableObject {
         status = "Creating and verifying a disk image..."
         Task {
             do {
+                if format == 6 || format == 7 {
+                    guard urls.isEmpty else {
+                        throw PascalError.invalid("Pascal blank images cannot be created with imported files")
+                    }
+                    let capacity: PascalFloppyCapacity = format == 6 ? .singleSided400K : .doubleSided800K
+                    let image = try await Task.detached {
+                        try PascalVolume.blankImage(name: name, capacity: capacity)
+                    }.value
+                    try MediaIO.create(image, at: destination)
+                    guard try MediaIO.readImage(destination) == image else {
+                        throw MediaError.message("Saved image read-back failed; inspect the new output before using it.")
+                    }
+                    busy = false
+                    openImage(at: destination)
+                    return
+                }
+                if format == 4 || format == 5 {
+                    let version: LisaBlankImageVersion = format == 4 ? .os2 : .os3
+                    let image = try await Task.detached {
+                        var image = try LisaBlankImage.make(version: version, name: name)
+                        if !urls.isEmpty {
+                            let snapshots = try Model.readLisaPackages(urls)
+                            let volume = try LisaVolume(data: image)
+                            guard let desktop = try LisaDesktopVolume(volume: volume),
+                                  let diskEntryID = desktop.diskEntryID else {
+                                throw LisaError.invalid("new Lisa image has no Office Desktop disk entry")
+                            }
+                            image = try LisaVolume.addingDesktopDocuments(
+                                snapshots, to: image, parentEntryID: diskEntryID
+                            )
+                        }
+                        return image
+                    }.value
+                    try MediaIO.create(image, at: destination)
+                    guard try MediaIO.readImage(destination) == image else {
+                        throw MediaError.message("Saved image read-back failed; inspect the new output before using it.")
+                    }
+                    busy = false
+                    openImage(at: destination)
+                    return
+                }
                 let result = try await Task.detached {
                     var image: Data
                     switch format {
@@ -397,6 +528,7 @@ final class Model: ObservableObject {
                     return (volume: volume, catalog: ImageIconCatalog(volume: volume), image: image)
                 }.value
                 readOnlyVolume = nil
+                lisaDesktopVolume = nil
                 unrecognizedImage = nil
                 selectedReadOnlyIDs = []
                 volume = result.volume
@@ -438,7 +570,9 @@ final class Model: ObservableObject {
 
     @discardableResult
     func insertFiles(_ urls: [URL], directoryID: UInt32? = nil) -> Bool {
-        guard canInsertFiles, let volume, !urls.isEmpty else { return false }
+        guard canInsertFiles, !urls.isEmpty else { return false }
+        if volume == nil { return insertPascalFiles(urls) }
+        guard let volume else { return false }
         let targetID = directoryID ?? insertionDirectory?.id
         guard let directory = volume.entries.first(where: { $0.id == targetID && $0.isDirectory }) else {
             error = "Choose a destination folder."
@@ -476,8 +610,35 @@ final class Model: ObservableObject {
         return true
     }
 
+    @discardableResult
+    private func insertPascalFiles(_ urls: [URL]) -> Bool {
+        guard canEditPascalFiles, let pascal = readOnlyVolume as? PascalVolume else { return false }
+        busy = true
+        status = "Importing regular files into the Pascal directory..."
+        Task {
+            do {
+                let result = try await Task.detached {
+                    let files = try HFSImport.readFiles(urls)
+                    guard files.allSatisfy({ $0.resourceFork.isEmpty }) else {
+                        throw PascalError.invalid("Pascal files cannot contain a resource fork")
+                    }
+                    let items = files.map { PascalFileItem(name: $0.name, data: $0.dataFork) }
+                    let image = try pascal.addingFiles(items)
+                    return (image, try PascalVolume(data: image))
+                }.value
+                applyPascalImage(result.0, volume: result.1)
+                status = "Added \(urls.count) files to the Pascal image in memory. Save or Save As to keep the change."
+            } catch {
+                self.error = String(describing: error)
+                status = "Import failed. The image and source files are unchanged."
+            }
+            busy = false
+        }
+        return true
+    }
+
     func saveImage(asCopy: Bool = false, to output: URL? = nil) {
-        guard !busy, volume?.recoveryWarnings.isEmpty == true, let imageData, let source, let savedImageData else { return }
+        guard canSaveAs, let imageData, let source, let savedImageData else { return }
         guard asCopy || !requiresSaveAs else {
             error = "Use Save As to preserve the original damaged image."
             return
@@ -500,7 +661,9 @@ final class Model: ObservableObject {
             if let output { destination = output }
             else {
                 let panel = NSSavePanel()
-                panel.nameFieldStringValue = volume?.imageFormat == .diskCopy42 ? "Modified.image" : "Modified.img"
+                panel.nameFieldStringValue = (volume?.imageFormat == .diskCopy42
+                    || readOnlyVolume is LisaVolume || readOnlyVolume is PascalVolume)
+                    ? "Modified.image" : "Modified.img"
                 panel.message = "Save current contents to a NEW image. Existing files are refused."
                 guard panel.runModal() == .OK, let url = panel.url else { return }
                 destination = url
@@ -517,11 +680,21 @@ final class Model: ObservableObject {
         }
         busy = true
         status = "Saving and verifying image..."
+        let isLisa = canSaveLisaImage
+        let isPascal = canSavePascalImage
         Task {
             do {
                 try await Task.detached {
-                    if asCopy { try HFSImageSave.saveCopy(imageData, to: destination) }
-                    else { try HFSImageSave.save(imageData, to: destination, replacing: savedImageData) }
+                    if isLisa {
+                        if asCopy { try LisaImageSave.saveCopy(imageData, to: destination) }
+                        else { try LisaImageSave.save(imageData, to: destination, replacing: savedImageData) }
+                    } else if isPascal {
+                        if asCopy { try PascalImageSave.saveCopy(imageData, to: destination) }
+                        else { try PascalImageSave.save(imageData, to: destination, replacing: savedImageData) }
+                    } else {
+                        if asCopy { try HFSImageSave.saveCopy(imageData, to: destination) }
+                        else { try HFSImageSave.save(imageData, to: destination, replacing: savedImageData) }
+                    }
                 }.value
                 if physicalDisk == nil {
                     self.source = destination
@@ -533,6 +706,38 @@ final class Model: ObservableObject {
             } catch {
                 self.error = String(describing: error)
                 status = "Save failed. Pending edits remain in memory."
+            }
+            busy = false
+        }
+    }
+
+    func createLisaDeserializedCopy(to output: URL? = nil) {
+        guard canCreateLisaDeserializedCopy, let image = lisaImageData else { return }
+        let destination: URL
+        if let output {
+            destination = output
+        } else {
+            let panel = NSSavePanel()
+            let baseName = source?.deletingPathExtension().lastPathComponent ?? "Lisa-application"
+            panel.nameFieldStringValue = "\(baseName)-deserialized.dc42"
+            panel.message = "Creates a new copy. The opened image remains unchanged; unknown serialization layouts are refused."
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            destination = url
+        }
+
+        busy = true
+        status = "Creating and verifying deserialized Lisa application copy..."
+        Task {
+            do {
+                let report = try await Task.detached {
+                    try LisaImageSave.saveDeserializedCopy(image, to: destination)
+                }.value
+                let toolCount = report.toolRecordsCleared
+                let toolDescription = "\(toolCount) Lisa tool record\(toolCount == 1 ? "" : "s")"
+                let diskDescription = report.diskSerialCleared ? " and the Office System disk serial" : ""
+                status = "Created \(destination.lastPathComponent), clearing \(toolDescription)\(diskDescription). The original image is unchanged."
+            } catch {
+                self.error = String(describing: error)
             }
             busy = false
         }
@@ -840,6 +1045,20 @@ final class Model: ObservableObject {
     }
 
     func deleteSelection() {
+        if volume == nil {
+            guard canDeleteSelection, let desktop = lisaDesktopVolume else { return }
+            let ids = selectedReadOnlyIDs.sorted(by: >)
+            let items = desktop.entries.filter { selectedReadOnlyIDs.contains($0.id) }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = items.count == 1 ? "Delete \(items[0].name)?" : "Delete \(items.count) selected documents?"
+            alert.informativeText = "This deletes the selected Office documents and their backing files. Changes remain in memory until saved. Keep a backup of the original image."
+            alert.addButton(withTitle: "Delete")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            deleteLisaDocuments(ids)
+            return
+        }
         guard canInsertFiles, let volume, !selectedIDs.isEmpty else { return }
         let ids = selectedIDs.sorted()
         let items: [HFSEntry]
@@ -858,6 +1077,47 @@ final class Model: ObservableObject {
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         deleteItems(ids)
+    }
+
+    func deleteLisaDocuments(_ ids: [Int]) {
+        guard canDeleteSelection, let image = imageData, !ids.isEmpty,
+              Set(ids) == selectedReadOnlyIDs else { return }
+        busy = true
+        Task {
+            do {
+                let result = try await Task.detached {
+                    var staged = image
+                    for id in ids.sorted(by: >) {
+                        staged = try LisaVolume.deletingDesktopDocument(in: staged, entryID: id)
+                    }
+                    let volume = try LisaVolume(data: staged)
+                    guard let desktop = try LisaDesktopVolume(volume: volume) else {
+                        throw LisaError.invalid("missing Office Desktop after deletion")
+                    }
+                    return (staged, volume, desktop)
+                }.value
+                applyLisaImage(result.0, volume: result.1, desktop: result.2)
+                status = "Deleted \(ids.count) Office documents in memory. Use Save or Save As to keep the change."
+            } catch { self.error = String(describing: error) }
+            busy = false
+        }
+    }
+
+    func applyLisaImage(_ image: Data, volume: LisaVolume, desktop: LisaDesktopVolume) {
+        imageData = image
+        readOnlyVolume = volume
+        lisaDesktopVolume = desktop
+        selectedReadOnlyIDs = []
+        documentID = UUID()
+        hasUnsavedChanges = true
+    }
+
+    func applyPascalImage(_ image: Data, volume: PascalVolume) {
+        imageData = image
+        readOnlyVolume = volume
+        selectedReadOnlyIDs = []
+        documentID = UUID()
+        hasUnsavedChanges = true
     }
 
     func deleteItems(_ ids: [UInt32]) {
@@ -981,7 +1241,7 @@ final class Model: ObservableObject {
     }
 
     func exportFiles() {
-        if let readOnlyVolume {
+        if let readOnlyVolume = displayedReadOnlyVolume {
             let panel = NSSavePanel()
             panel.nameFieldStringValue = readOnlyVolume.name
             panel.message = "Choose a NEW folder for raw file bytes. Filesystem-specific metadata is not exported."
@@ -1015,7 +1275,7 @@ final class Model: ObservableObject {
     }
 
     func exportSelectedReadOnlyFiles() {
-        guard let readOnlyVolume, !selectedReadOnlyIDs.isEmpty else { return }
+        guard let readOnlyVolume = displayedReadOnlyVolume, canExportReadOnlySelection else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(readOnlyVolume.name) Selection"
         panel.message = "Choose a NEW folder for the selected items and their contents."
@@ -1384,8 +1644,9 @@ private struct MacFloppyHelp: View {
                 Text("MacFloppy Help").font(.largeTitle)
                 section("Images", """
                     Open a raw HFS or MFS image or an uncompressed Disk Copy 4.2 image. \
-                    Use New blank image to create one, or drop files and folders onto an empty window \
-                    to create a populated image. Dropped image files open in separate windows.
+                    Use New blank image to create nonbootable HFS, MFS or Lisa OS 2.0/3.1 400K images. \
+                    HFS/MFS images accept dropped files and folders; Lisa images accept MacFloppy Lisa document packages. \
+                    Dropped image files open in separate windows.
 
                     Add, drag, copy, paste, rename, move or delete items where the image permits editing. \
                     Double-click the disk name to rename it. Double-click an item name, or click and \
@@ -1396,15 +1657,27 @@ private struct MacFloppyHelp: View {
                     prevent the edit. Compressed Finder bundles cannot currently be rebuilt; use a \
                     classic Mac Finder for those disks. Use Save As and test the result in your intended classic Mac. \
                     Save replaces the opened image after confirmation; Save As creates a new image. \
-                    Damaged recovery images and Disk Copy images with sector tags are read-only.
+                    Damaged recovery images and tagged Macintosh Disk Copy images are read-only.
 
                     Pascal filesystem images, tagged Lisa OS 1 Twiggy images, and tagged 400K \
-                    Lisa OS 2 and 3 Disk Copy images \
-                    can be browsed and exported read-only. Export files creates a new folder containing \
+                    Lisa OS 2 and 3 Disk Copy images can be browsed and exported. Pascal supports \
+                    flat-file copy, paste, drag and drop; folders, resource forks and filenames over \
+                    15 MacRoman bytes are rejected. Tagged Pascal images remain read-only. On supported \
+                    Lisa OS 2 and 3 Desktop images, document and stationery copy, paste, drag-copy and \
+                    deletion are supported. Drag a document to Finder to choose a raw file or \
+                    a restorable MacFloppy package; drop or paste the package onto a supported \
+                    Lisa OS 2 or 3 Desktop to restore it. Copying between OS versions is unsupported. \
+                    Use Save As, keep the original and verify \
+                    the result in Lisa OS. \
+                    File > Create deserialized copy clears recognized Lisa OS 2/3 tool serialization fields in a new image; \
+                    the opened image is unchanged and unrecognized layouts are refused. \
+                    MacFloppy > Check for Updates compares the installed version with the latest stable GitHub release \
+                    and can open its release page. \
+                    Export files creates a new folder containing \
                     raw file bytes. Filesystem-specific metadata and text formatting are not converted. Select files or folders \
                     and choose Export selected, or drag them to Finder. Command-click selects multiple \
-                    items. Dragging these items directly into another MacFloppy image, disk editing \
-                    and bootable-disk creation are not supported.
+                    items. Other read-only formats cannot be copied directly into another \
+                    MacFloppy image. Bootable-disk creation is not supported.
                     """)
                 section("USB floppy setup", """
                     Install the signed, notarized app in Applications. Enable USB floppy access in \
@@ -1460,6 +1733,7 @@ private struct MacFloppyHelp: View {
 
 private struct ImageWindow: View {
     @StateObject private var model = Model()
+    @ObservedObject private var lisaIconCache = LisaApplicationIconCache.shared
     @State private var rootTargeted = false
     @State private var openedRequest = false
     @Environment(\.openWindow) private var openWindow
@@ -1478,7 +1752,7 @@ private struct ImageWindow: View {
                     Button("Export files...", action: model.exportFiles).disabled(model.volume == nil && model.readOnlyVolume == nil)
                     if model.readOnlyVolume != nil {
                         Button("Export selected...", action: model.exportSelectedReadOnlyFiles)
-                            .disabled(model.selectedReadOnlyIDs.isEmpty)
+                            .disabled(!model.canExportReadOnlySelection)
                     }
                     Button("Add files or folders...", action: model.chooseFilesToInsert).disabled(!model.canInsertFiles)
                     if model.busy { ProgressView().controlSize(.small) }
@@ -1489,26 +1763,37 @@ private struct ImageWindow: View {
                   HStack {
                     Button("Save") { model.saveImage() }.disabled(!model.canSave)
                     Button("Save As...") { model.saveImage(asCopy: true) }
-                        .disabled(model.busy || model.volume == nil || model.volume?.recoveryWarnings.isEmpty == false)
+                        .disabled(!model.canSaveAs)
                     Button("Write to floppy...") { appDelegate.writeFocusedImageToFloppy(model) }
                         .disabled(!model.canWriteToFloppy || !appDelegate.physicalAccessEnabled || appDelegate.floppyDriveCount == 0)
                     Button("New folder...") { model.createFolder() }.disabled(!model.canCreateFolders)
                     Button("Rebuild Desktop (Experimental)") { model.rebuildFinderDesktop() }.disabled(!model.canInsertFiles)
-                    Button("Copy") { model.copySelection() }.disabled(model.selectedIDs.isEmpty)
-                    Button("Paste") { model.pasteItems() }.disabled(!model.canInsertFiles)
+                    Button("Copy") { model.copySelection() }
+                        .disabled(model.selectedIDs.isEmpty && !model.canDeleteSelection)
+                    Button("Paste") { model.pasteItems() }.disabled(!model.canInsertFiles && !model.canEditLisaDesktop)
                     if let id = model.selection, id != 2, model.selectedIDs.count == 1 {
                         Button("Rename...") { model.renameItem(id) }.disabled(!model.canEditFolders)
                         Button("Move to folder...") { model.chooseMoveDestination(id) }.disabled(!model.canEditFolders)
                     }
-                    if !model.selectedIDs.isEmpty {
-                        Button("Delete...") { model.deleteSelection() }.disabled(!model.canInsertFiles)
+                    if !model.selectedIDs.isEmpty || !model.selectedReadOnlyIDs.isEmpty {
+                        Button("Delete...") { model.deleteSelection() }.disabled(!model.canDeleteSelection)
                     }
                   }
                 }
                 .scrollIndicators(.hidden)
-                if let disk = model.readOnlyVolume {
+                if let disk = model.displayedReadOnlyVolume {
                     Text(disk.name).font(.title2)
-                    Text("\(disk.formatDescription) — read-only").font(.caption).foregroundStyle(.secondary)
+                    Text("\(disk.formatDescription) — \(model.lisaEditingStatusDescription)")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if model.lisaDesktopVolume != nil {
+                        Picker("View", selection: $model.showsLisaDesktop) {
+                            Text("Desktop").tag(true)
+                            Text("Raw files").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                        .disabled(model.busy)
+                    }
                     ReadOnlyOutline(model: model, volume: disk)
                 } else if let volume = model.volume {
                     EditableVolumeName(model: model, name: volume.volumeName)
@@ -1560,6 +1845,11 @@ private struct ImageWindow: View {
             .background(WindowLifecycle(model: model, appDelegate: appDelegate))
             .focusedSceneObject(model)
             .onAppear {
+                do {
+                    try lisaIconCache.refreshCount()
+                } catch {
+                    model.error = "Could not read the Lisa application icon cache: \(error)"
+                }
                 appDelegate.installOpenHandler { request in openWindow(id: "image", value: request) }
                 if !openedRequest, let request {
                     openedRequest = true
@@ -1633,7 +1923,56 @@ private struct FloppyDiskIcon: Shape {
 
 private struct ImageCommands: Commands {
     @FocusedObject private var model: Model?
+    @ObservedObject private var lisaIconCache = LisaApplicationIconCache.shared
     @Environment(\.openWindow) private var openWindow
+    @State private var isCheckingForUpdates = false
+
+    private func checkForUpdates() {
+        guard !isCheckingForUpdates else { return }
+        isCheckingForUpdates = true
+        Task {
+            defer { isCheckingForUpdates = false }
+            do {
+                guard let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else {
+                    throw GitHubUpdateCheckError.currentVersionUnavailable
+                }
+                let result = try await GitHubUpdateChecker.check(currentVersion: currentVersion)
+                if result.isUpdateAvailable {
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "Update Available"
+                    alert.informativeText = "MacFloppy \(result.latestVersion) is available. You are using version \(result.currentVersion)."
+                    alert.addButton(withTitle: "Open Release")
+                    alert.addButton(withTitle: "Later")
+                    if alert.runModal() == .alertFirstButtonReturn,
+                       !NSWorkspace.shared.open(result.releaseURL) {
+                        showUpdateError(
+                            title: "Could Not Open Release Page",
+                            message: "MacFloppy could not open \(result.releaseURL.absoluteString)."
+                        )
+                    }
+                } else {
+                    let alert = NSAlert()
+                    alert.alertStyle = .informational
+                    alert.messageText = "You're Up to Date"
+                    alert.informativeText = "MacFloppy \(result.currentVersion) is the latest available release."
+                    alert.addButton(withTitle: "OK")
+                    alert.runModal()
+                }
+            } catch {
+                showUpdateError(title: "Could Not Check for Updates", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func showUpdateError(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
 
     var body: some Commands {
             CommandGroup(replacing: .newItem) {
@@ -1651,12 +1990,26 @@ private struct ImageCommands: Commands {
                 Button("Save") { model?.saveImage() }.keyboardShortcut("s").disabled(model?.canSave != true)
                 Button("Save As...") { model?.saveImage(asCopy: true) }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(model == nil || model?.busy == true || model?.volume == nil || model?.volume?.recoveryWarnings.isEmpty == false)
+                    .disabled(model?.canSaveAs != true)
+                Button("Create deserialized copy...") { model?.createLisaDeserializedCopy() }
+                    .disabled(model?.canCreateLisaDeserializedCopy != true)
+                Button("Clear icon cache") {
+                    do {
+                        try lisaIconCache.clear()
+                    } catch {
+                        model?.error = "Could not clear the Lisa application icon cache: \(error)"
+                    }
+                }
+                .disabled(model == nil || model?.busy == true || lisaIconCache.cachedIconCount == 0)
+            }
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates...") { checkForUpdates() }
+                    .disabled(isCheckingForUpdates)
             }
             CommandGroup(after: .pasteboard) {
                 Button("Delete...") { model?.deleteSelection() }
                     .keyboardShortcut(.delete, modifiers: .command)
-                    .disabled(model?.canInsertFiles != true || model?.selectedIDs.isEmpty != false)
+                    .disabled(model?.canDeleteSelection != true)
             }
             CommandGroup(replacing: .help) {
                 Button("MacFloppy Help") { openWindow(id: "help") }

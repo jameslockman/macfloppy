@@ -18,6 +18,9 @@ public enum ReadOnlyExport {
         guard !ids.isEmpty, ids.allSatisfy({ entriesByID[$0] != nil }) else {
             throw MediaError.message("Select one or more valid files or folders to export.")
         }
+        guard ids.allSatisfy({ entriesByID[$0]?.isExtractable == true }) else {
+            throw MediaError.message("A selected Desktop object has no backing file to export.")
+        }
         var roots = Set<Int>()
         for id in ids {
             guard let entry = entriesByID[id] else {
@@ -42,6 +45,9 @@ public enum ReadOnlyExport {
     public static func exportItem(_ volume: any ReadOnlyDiskVolume, id: Int, to destination: URL) throws {
         let entriesByID = Dictionary(uniqueKeysWithValues: volume.entries.map { ($0.id, $0) })
         guard let entry = entriesByID[id] else { throw MediaError.message("Selected item is missing.") }
+        guard entry.isExtractable else {
+            throw MediaError.message("This Desktop object has no backing file to export.")
+        }
         if entry.isDirectory {
             let entries = try descendants(in: volume, roots: [id], entriesByID: entriesByID)
                 .filter { $0.id != id }
@@ -85,7 +91,7 @@ public enum ReadOnlyExport {
         try manager.createDirectory(at: staging, withIntermediateDirectories: false)
         do {
             var directories: [Int: URL] = [0: staging]
-            var pending = entries
+            var pending = entries.filter(\.isExtractable)
             while !pending.isEmpty {
                 let ready = pending.filter { roots.contains($0.id) || directories[$0.parentID] != nil }
                 guard !ready.isEmpty else { throw MediaError.message("Invalid directory hierarchy") }

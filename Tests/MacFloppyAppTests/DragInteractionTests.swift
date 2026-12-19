@@ -4,6 +4,236 @@ import HFSCore
 @testable import MacFloppyApp
 
 final class DragInteractionTests: XCTestCase {
+    func testLisaPackageRejectsInvalidData() throws {
+        XCTAssertThrowsError(try LisaClipboard.decode(Data("not a package".utf8)))
+        XCTAssertThrowsError(try LisaClipboard.decode(PropertyListEncoder().encode(LisaClipboard(items: []))))
+        XCTAssertThrowsError(try LisaClipboard.decode(Data(count: LisaClipboard.maximumBytes + 1)))
+    }
+
+    @MainActor
+    func testLisaDesktopViewSwitchAndDragWhenSamplesProvided() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_DESKTOP_SAMPLES"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_DESKTOP_SAMPLES to the Lisa snapshot folder.")
+        }
+        _ = NSApplication.shared
+        let model = Model()
+        model.showReadOnlyWarnings = { _ in }
+        model.openImage(at: URL(fileURLWithPath: directory).appendingPathComponent("08-second-empty.dc42"))
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        let desktop = try XCTUnwrap(model.displayedReadOnlyVolume as? LisaDesktopVolume)
+        let unsaved = try XCTUnwrap(desktop.entries.first { $0.name == "Second Calc" })
+        let file = try XCTUnwrap(desktop.entries.first { $0.name == "Calc stuff" })
+        model.selectedReadOnlyIDs = [unsaved.id]
+        XCTAssertFalse(model.canExportReadOnlySelection)
+
+        let outline = NSOutlineView()
+        let coordinator = ReadOnlyOutline.Coordinator(model: model)
+        coordinator.outline = outline
+        outline.delegate = coordinator
+        outline.dataSource = coordinator
+        let nameColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
+        outline.addTableColumn(nameColumn)
+        let sizeColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
+        outline.addTableColumn(sizeColumn)
+        coordinator.update(volume: desktop)
+        let noDataNode = try XCTUnwrap(coordinator.nodes[unsaved.id])
+        let nameCell = try XCTUnwrap(coordinator.outlineView(outline, viewFor: nameColumn, item: noDataNode) as? ImageOutlineCell)
+        XCTAssertEqual(nameCell.toolTip, "LisaCalc document")
+        XCTAssertEqual(coordinator.symbolName(for: unsaved), "tablecells")
+        XCTAssertNotNil(nameCell.imageView?.image)
+        let sizeCell = try XCTUnwrap(coordinator.outlineView(outline, viewFor: sizeColumn, item: noDataNode) as? ImageOutlineCell)
+        XCTAssertEqual(sizeCell.textField?.stringValue, "—")
+        let clipboard = try XCTUnwrap(desktop.entries.first { $0.name == "Clipboard" })
+        let clipboardNode = try XCTUnwrap(coordinator.nodes[clipboard.id])
+        let clipboardCell = try XCTUnwrap(coordinator.outlineView(outline, viewFor: nameColumn, item: clipboardNode) as? ImageOutlineCell)
+        XCTAssertEqual(clipboardCell.toolTip, "Clipboard")
+        XCTAssertEqual(coordinator.symbolName(for: clipboard), "clipboard")
+        XCTAssertNotNil(coordinator.outlineView(outline, pasteboardWriterForItem: noDataNode) as? LisaFilePromise)
+        model.selectedReadOnlyIDs = [file.id]
+        let node = try XCTUnwrap(coordinator.nodes[file.id])
+        let promise = try XCTUnwrap(coordinator.outlineView(outline, pasteboardWriterForItem: node) as? NSFilePromiseProvider)
+        XCTAssertNotNil(promise.userInfo as? LisaPromiseWriter)
+        let snapshot = try LisaVolume.snapshotDesktopDocument(in: try XCTUnwrap(model.lisaImageData), entryID: file.id)
+        let writer = LisaPromiseWriter(volume: desktop, entry: file, snapshot: snapshot, choose: { _ in .raw })
+        XCTAssertEqual(writer.filePromiseProvider(promise, fileNameForType: "public.data"), "Calc stuff")
+        let destination = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: destination) }
+        var completed = false
+        writer.filePromiseProvider(promise, writePromiseTo: destination) { error in
+            XCTAssertNil(error)
+            completed = true
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(try Data(contentsOf: destination), try desktop.data(for: file))
+        var overwriteError: Error?
+        writer.filePromiseProvider(promise, writePromiseTo: destination) { overwriteError = $0 }
+        XCTAssertNotNil(overwriteError)
+        XCTAssertEqual(try Data(contentsOf: destination), try desktop.data(for: file))
+
+        let emptySnapshot = try LisaVolume.snapshotDesktopDocument(in: try XCTUnwrap(model.lisaImageData),
+                                                                    entryID: unsaved.id)
+        let cancelled = LisaPromiseWriter(volume: desktop, entry: unsaved, snapshot: emptySnapshot,
+                                          choose: { rawAvailable in
+                                              XCTAssertFalse(rawAvailable)
+                                              return .cancel
+                                          })
+        _ = cancelled.filePromiseProvider(promise, fileNameForType: "public.data")
+        let cancelledURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var cancelError: Error?
+        cancelled.filePromiseProvider(promise, writePromiseTo: cancelledURL) { cancelError = $0 }
+        XCTAssertEqual((cancelError as? CocoaError)?.code, .userCancelled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelledURL.path))
+
+        model.showsLisaDesktop = false
+        XCTAssertTrue(model.selectedReadOnlyIDs.isEmpty)
+        let raw = try XCTUnwrap(model.displayedReadOnlyVolume)
+        coordinator.update(volume: raw)
+        XCTAssertTrue(coordinator.nodes.values.contains { $0.entry.name == "{D101T3}" })
+        XCTAssertFalse(coordinator.nodes.values.contains { $0.entry.name == "Calc stuff" })
+
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: image) }
+        model.createImage(at: image, name: "New Disk")
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertNil(model.lisaDesktopVolume)
+        XCTAssertNil(model.displayedReadOnlyVolume)
+        XCTAssertNotNil(model.volume)
+    }
+
+    @MainActor
+    func testLisaApplicationAppearsAsSingleDesktopObjectWhenSampleProvided() async throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_APPLICATION_IMAGE"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_APPLICATION_IMAGE to a Lisa application disk image.")
+        }
+        _ = NSApplication.shared
+        let model = Model()
+        model.showReadOnlyWarnings = { _ in }
+        model.openImage(at: URL(fileURLWithPath: path))
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+
+        let desktop = try XCTUnwrap(model.displayedReadOnlyVolume as? LisaDesktopVolume)
+        let application = try XCTUnwrap(desktop.entries.first { desktop.icons[$0.id] == .tool })
+        let backingFiles = desktop.entries.filter { $0.parentID == application.id }
+        XCTAssertGreaterThan(backingFiles.count, 1)
+
+        let outline = NSOutlineView()
+        let coordinator = ReadOnlyOutline.Coordinator(model: model)
+        coordinator.outline = outline
+        outline.delegate = coordinator
+        outline.dataSource = coordinator
+        coordinator.update(volume: desktop)
+
+        let applicationNode = try XCTUnwrap(coordinator.nodes[application.id])
+        XCTAssertTrue(application.isExtractable)
+        XCTAssertTrue(application.isDirectory)
+        XCTAssertEqual(coordinator.outlineView(outline, numberOfChildrenOfItem: applicationNode), 0)
+        XCTAssertFalse(coordinator.outlineView(outline, isItemExpandable: applicationNode))
+        XCTAssertTrue(backingFiles.allSatisfy { coordinator.nodes[$0.id] == nil })
+        let promise = try XCTUnwrap(
+            coordinator.outlineView(outline, pasteboardWriterForItem: applicationNode) as? NSFilePromiseProvider
+        )
+        XCTAssertTrue(promise.userInfo is ReadOnlyPromiseWriter)
+    }
+
+    @MainActor
+    func testStandardLisaCalcApplicationUsesGenericIconWhenSampleProvided() async throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_STANDARD_APP_IMAGE"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_STANDARD_APP_IMAGE to a LisaCalc disk image.")
+        }
+        _ = NSApplication.shared
+        let model = Model()
+        model.showReadOnlyWarnings = { _ in }
+        model.openImage(at: URL(fileURLWithPath: path))
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+
+        let desktop = try XCTUnwrap(model.displayedReadOnlyVolume as? LisaDesktopVolume)
+        let application = try XCTUnwrap(desktop.entries.first {
+            desktop.standardToolIcons[$0.id] == .calc
+        })
+        let outline = NSOutlineView()
+        let coordinator = ReadOnlyOutline.Coordinator(model: model)
+        coordinator.outline = outline
+        coordinator.update(volume: desktop)
+
+        XCTAssertEqual(coordinator.symbolName(for: application), "tablecells")
+    }
+
+    @MainActor
+    func testLisaDeskAccessoryAppearsAsSingleDesktopObjectWhenSampleProvided() async throws {
+        guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_CLOCK_IMAGE"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_CLOCK_IMAGE to a Lisa OS image containing Clock.")
+        }
+        _ = NSApplication.shared
+        let model = Model()
+        model.showReadOnlyWarnings = { _ in }
+        model.openImage(at: URL(fileURLWithPath: path))
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+
+        let desktop = try XCTUnwrap(model.displayedReadOnlyVolume as? LisaDesktopVolume)
+        let clock = try XCTUnwrap(desktop.entries.first {
+            $0.name.caseInsensitiveCompare("Clock") == .orderedSame && desktop.icons[$0.id] == .clock
+        })
+        let backingFiles = desktop.entries.filter { $0.parentID == clock.id }
+        XCTAssertGreaterThan(backingFiles.count, 1)
+
+        let outline = NSOutlineView()
+        let coordinator = ReadOnlyOutline.Coordinator(model: model)
+        coordinator.outline = outline
+        outline.delegate = coordinator
+        outline.dataSource = coordinator
+        coordinator.update(volume: desktop)
+
+        let clockNode = try XCTUnwrap(coordinator.nodes[clock.id])
+        XCTAssertTrue(clock.isDirectory)
+        XCTAssertTrue(desktop.singleObjectIDs.contains(clock.id))
+        XCTAssertEqual(coordinator.outlineView(outline, numberOfChildrenOfItem: clockNode), 0)
+        XCTAssertFalse(coordinator.outlineView(outline, isItemExpandable: clockNode))
+        XCTAssertTrue(backingFiles.allSatisfy { coordinator.nodes[$0.id] == nil })
+    }
+
+    @MainActor
+    func testLisaApplicationIconIsRenderedAndCachedWhenSampleProvided() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_ICON_SAMPLES"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_ICON_SAMPLES to the Lisa application disk folder.")
+        }
+        _ = NSApplication.shared
+        let model = Model()
+        model.showReadOnlyWarnings = { _ in }
+        model.openImage(at: URL(fileURLWithPath: directory).appendingPathComponent("label_list_for_7_7.dc42"))
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+
+        let desktop = try XCTUnwrap(model.displayedReadOnlyVolume as? LisaDesktopVolume)
+        let application = try XCTUnwrap(desktop.entries.first { entry in
+            desktop.icons[entry.id] == .tool && (try? desktop.applicationIconData(for: entry.id)) != nil
+        })
+        let sourceIcon = try XCTUnwrap(try desktop.applicationIconData(for: application.id))
+        let cacheDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cacheDirectory) }
+        let cache = LisaApplicationIconCache(directory: cacheDirectory)
+
+        let outline = NSOutlineView()
+        let coordinator = ReadOnlyOutline.Coordinator(model: model, lisaIconCache: cache)
+        coordinator.outline = outline
+        outline.delegate = coordinator
+        outline.dataSource = coordinator
+        let nameColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
+        outline.addTableColumn(nameColumn)
+        coordinator.update(volume: desktop)
+
+        let node = try XCTUnwrap(coordinator.nodes[application.id])
+        let cell = try XCTUnwrap(coordinator.outlineView(outline, viewFor: nameColumn, item: node) as? ImageOutlineCell)
+        XCTAssertEqual(cell.imageView?.image?.size, NSSize(width: 48, height: 32))
+        XCTAssertEqual(try cache.data(forApplication: application.name), sourceIcon)
+        XCTAssertEqual(try LisaApplicationIconCache(directory: cacheDirectory)
+            .data(forApplication: application.name), sourceIcon)
+    }
+
     @MainActor
     func testOpeningTwiggyImageAndDraggingFileWhenSampleProvided() async throws {
         guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_TWIGGY_SAMPLE"] else {
@@ -110,7 +340,7 @@ final class DragInteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testOpeningLisaImageIsReadOnlyWhenSampleProvided() async throws {
+    func testOpeningLisaImageWhenSampleProvided() async throws {
         guard let path = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_SAMPLE"] else {
             throw XCTSkip("Set MACFLOPPY_LISA_SAMPLE to a tagged Lisa OS 2/3 sample.")
         }
@@ -126,7 +356,148 @@ final class DragInteractionTests: XCTestCase {
         XCTAssertFalse(model.canSave)
         XCTAssertFalse(model.canInsertFiles)
         XCTAssertFalse(model.canWriteToFloppy)
-        XCTAssertTrue(model.status.contains("read-only"))
+        XCTAssertTrue(model.status.contains("read-only") || model.status.contains("Document editing is supported"))
+    }
+
+    @MainActor
+    func testLisaDeletionIsStagedAndSavedAsCopyWhenSamplesProvided() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_DESKTOP_SAMPLES"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_DESKTOP_SAMPLES to the Lisa snapshot folder.")
+        }
+        let source = URL(fileURLWithPath: directory).appendingPathComponent("04-trash.dc42")
+        let original = try Data(contentsOf: source)
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: output) }
+        let model = Model()
+        model.openImage(at: source)
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        let desktop = try XCTUnwrap(model.lisaDesktopVolume)
+        let entry = try XCTUnwrap(desktop.entries.first { $0.name == "Test one" })
+        model.selectedReadOnlyIDs = [entry.id]
+        XCTAssertTrue(model.canDeleteSelection)
+        model.deleteLisaDocuments([entry.id])
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertTrue(model.hasUnsavedChanges)
+        XCTAssertTrue(model.canSave)
+        XCTAssertFalse(try XCTUnwrap(model.lisaDesktopVolume).entries.contains { $0.name == "Test one" })
+        XCTAssertEqual(try Data(contentsOf: source), original)
+        model.saveImage(asCopy: true, to: output)
+        while model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.error)
+        XCTAssertFalse(model.hasUnsavedChanges)
+        XCTAssertEqual(try Data(contentsOf: source), original)
+        let result = try LisaVolume(data: Data(contentsOf: output))
+        XCTAssertFalse(try XCTUnwrap(LisaDesktopVolume(volume: result)).entries.contains { $0.name == "Test one" })
+    }
+
+    @MainActor
+    func testLisaCopyPasteLeavesSourceUntouchedWhenSamplesProvided() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_COPY_SAMPLES"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_COPY_SAMPLES to the LisaEm copy snapshot folder.")
+        }
+        let folder = URL(fileURLWithPath: directory)
+        let sourceURL = folder.appendingPathComponent("13-before copy source.dc42")
+        let targetURL = folder.appendingPathComponent("14-before copy target.dc42")
+        let originalSource = try Data(contentsOf: sourceURL)
+        let originalTarget = try Data(contentsOf: targetURL)
+        let source = Model()
+        let target = Model()
+        source.openImage(at: sourceURL)
+        target.openImage(at: targetURL)
+        while source.busy || target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let sourceDesktop = try XCTUnwrap(source.lisaDesktopVolume)
+        let sourceEntry = try XCTUnwrap(sourceDesktop.entries.first { $0.name == "Third Calc" })
+        let bytes = try sourceDesktop.data(for: sourceEntry)
+        source.selectedReadOnlyIDs = [sourceEntry.id]
+        let clipboard = NSPasteboard(name: NSPasteboard.Name(UUID().uuidString))
+        defer { clipboard.releaseGlobally() }
+        source.copySelection(to: clipboard)
+        XCTAssertNil(source.error)
+        target.pasteItems(from: clipboard)
+        while target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(target.error)
+        let copied = try XCTUnwrap(target.lisaDesktopVolume)
+        let copiedEntry = try XCTUnwrap(copied.entries.first { $0.name == "Third Calc" })
+        XCTAssertEqual(try copied.data(for: copiedEntry), bytes)
+        XCTAssertTrue(target.hasUnsavedChanges)
+        XCTAssertFalse(source.hasUnsavedChanges)
+        XCTAssertEqual(try Data(contentsOf: sourceURL), originalSource)
+        XCTAssertEqual(try Data(contentsOf: targetURL), originalTarget)
+
+        let snapshot = try LisaVolume.snapshotDesktopDocument(in: originalSource, entryID: sourceEntry.id)
+        let writer = LisaPromiseWriter(volume: sourceDesktop, entry: sourceEntry, snapshot: snapshot, choose: { _ in .package })
+        let promise = LisaFilePromise(writer: writer, payload: try PropertyListEncoder().encode(LisaClipboard(items: [snapshot])))
+        XCTAssertEqual(writer.filePromiseProvider(promise, fileNameForType: "public.data"), "Third Calc.macfloppylisa")
+        let package = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            .appendingPathExtension("macfloppylisa")
+        defer { try? FileManager.default.removeItem(at: package) }
+        var exportError: Error?
+        writer.filePromiseProvider(promise, writePromiseTo: package) { exportError = $0 }
+        XCTAssertNil(exportError)
+        let restored = Model()
+        restored.openImage(at: targetURL)
+        while restored.busy { try await Task.sleep(for: .milliseconds(10)) }
+        clipboard.clearContents()
+        XCTAssertTrue(clipboard.writeObjects([package as NSURL]))
+        restored.pasteItems(from: clipboard)
+        while restored.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(restored.error)
+        let restoredDesktop = try XCTUnwrap(restored.lisaDesktopVolume)
+        let restoredEntry = try XCTUnwrap(restoredDesktop.entries.first { $0.name == "Third Calc" })
+        XCTAssertEqual(try restoredDesktop.data(for: restoredEntry), bytes)
+    }
+
+    @MainActor
+    func testLisaOS2CopyAndSaveWhenSamplesProvided() async throws {
+        guard let directory = ProcessInfo.processInfo.environment["MACFLOPPY_LISA_OS2_SNAPSHOTS"] else {
+            throw XCTSkip("Set MACFLOPPY_LISA_OS2_SNAPSHOTS to the Lisa OS 2 snapshot folder.")
+        }
+        let folder = URL(fileURLWithPath: directory)
+        let sourceURL = folder.appendingPathComponent("08-source.image")
+        let targetURL = folder.appendingPathComponent("10-destination-snapshot.image")
+        let sourceData = try Data(contentsOf: sourceURL)
+        let targetData = try Data(contentsOf: targetURL)
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: output) }
+        let source = Model()
+        let target = Model()
+        source.openImage(at: sourceURL)
+        target.openImage(at: targetURL)
+        while source.busy || target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(source.error)
+        XCTAssertNil(target.error)
+        let desktop = try XCTUnwrap(source.lisaDesktopVolume)
+        let entry = try XCTUnwrap(desktop.entries.first { $0.name == "source" })
+        let contents = try desktop.data(for: entry)
+        source.selectedReadOnlyIDs = [entry.id]
+        let clipboard = NSPasteboard(name: NSPasteboard.Name(UUID().uuidString))
+        defer { clipboard.releaseGlobally() }
+        source.copySelection(to: clipboard)
+        XCTAssertNil(source.error)
+        target.pasteItems(from: clipboard)
+        while target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(target.error)
+        let copied = try XCTUnwrap(target.lisaDesktopVolume)
+        let copiedEntry = try XCTUnwrap(copied.entries.first { $0.name == "source" })
+        XCTAssertEqual(try copied.data(for: copiedEntry), contents)
+        XCTAssertTrue(target.hasUnsavedChanges)
+        XCTAssertFalse(source.hasUnsavedChanges)
+        target.saveImage(asCopy: true, to: output)
+        while target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(target.error)
+        let saved = try XCTUnwrap(LisaDesktopVolume(volume: LisaVolume(data: Data(contentsOf: output))))
+        XCTAssertEqual(try saved.data(for: XCTUnwrap(saved.entries.first { $0.name == "source" })), contents)
+        XCTAssertEqual(try Data(contentsOf: sourceURL), sourceData)
+        XCTAssertEqual(try Data(contentsOf: targetURL), targetData)
+        let current = try XCTUnwrap(target.lisaDesktopVolume?.entries.first { $0.name == "source" })
+        target.selectedReadOnlyIDs = [current.id]
+        target.deleteLisaDocuments([current.id])
+        while target.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(target.error)
+        XCTAssertTrue(target.hasUnsavedChanges)
+        XCTAssertFalse(try XCTUnwrap(target.lisaDesktopVolume).entries.contains { $0.name == "source" })
     }
 
     @MainActor

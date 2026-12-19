@@ -54,6 +54,23 @@ final class PascalVolumeTests: XCTestCase {
         }
     }
 
+    func testCreatesBlankImagesAtBothSupportedCapacities() throws {
+        for capacity in [PascalFloppyCapacity.singleSided400K, .doubleSided800K] {
+            let image = try PascalVolume.blankImage(name: "PASCAL", capacity: capacity)
+            let volume = try PascalVolume(data: image)
+            XCTAssertEqual(image.count, capacity.rawValue)
+            XCTAssertEqual(volume.name, "PASCAL")
+            XCTAssertTrue(volume.entries.isEmpty)
+            XCTAssertTrue(volume.supportsEditing)
+        }
+    }
+
+    func testBlankImageRejectsInvalidVolumeNames() {
+        XCTAssertThrowsError(try PascalVolume.blankImage(name: "Untitled"))
+        XCTAssertThrowsError(try PascalVolume.blankImage(name: "PASCAL\u{7f}"))
+        XCTAssertThrowsError(try PascalVolume.blankImage(name: "💾"))
+    }
+
     func testRejectsDamagedExtentsSizesAndCatalog() throws {
         let first = 2 * 512 + 26
         let second = first + 26
@@ -83,6 +100,64 @@ final class PascalVolumeTests: XCTestCase {
         let volume = try PascalVolume(data: data)
         XCTAssertEqual(try volume.data(for: volume.entries[0]).count, 515)
         XCTAssertEqual(try volume.data(for: volume.entries[1]), Data())
+    }
+
+    func testAddsFilesAndSupportsClipboardCopies() throws {
+        let original = image()
+        let volume = try PascalVolume(data: original)
+        let contents = Data(repeating: 0x5a, count: 513)
+        let staged = try volume.addingFiles([
+            PascalFileItem(name: "NEW.DATA", data: contents),
+            PascalFileItem(name: "EMPTY", data: Data())
+        ])
+        let edited = try PascalVolume(data: staged)
+        XCTAssertEqual(edited.entries.map(\.name), ["A/B.OBJ", "DATA", "NEW.DATA", "EMPTY"])
+        XCTAssertEqual(try edited.data(for: edited.entries[0]), try volume.data(for: volume.entries[0]))
+        XCTAssertEqual(try edited.data(for: edited.entries[2]), contents)
+        XCTAssertEqual(try edited.data(for: edited.entries[3]), Data())
+
+        let copied = try edited.copiedItems(ids: [3])
+        let pasted = try PascalVolume(data: edited.addingCopiedItems(copied))
+        XCTAssertEqual(pasted.entries.last?.name, "NEW.DATA copy")
+        XCTAssertEqual(try pasted.data(for: try XCTUnwrap(pasted.entries.last)), contents)
+    }
+
+    func testPascalImportRejectsFoldersAndResourceForks() throws {
+        let volume = try PascalVolume(data: image())
+        let folder = HFSCopiedItem(name: "Folder", isDirectory: true, isLocked: false,
+                                   finderInfo: Data(repeating: 0, count: 32),
+                                   createdAt: .distantPast, modifiedAt: .distantPast,
+                                   data: Data(), resource: Data(), children: [])
+        let resourceFork = HFSCopiedItem(name: "File", isDirectory: false, isLocked: false,
+                                         finderInfo: Data(repeating: 0, count: 32),
+                                         createdAt: .distantPast, modifiedAt: .distantPast,
+                                         data: Data([1]), resource: Data([2]), children: [])
+        XCTAssertThrowsError(try volume.addingCopiedItems([folder]))
+        XCTAssertThrowsError(try volume.addingCopiedItems([resourceFork]))
+        XCTAssertThrowsError(try volume.addingFiles([PascalFileItem(name: "TOO-LONG-FILENAME", data: Data())]))
+    }
+
+    func testTaggedPascalImageRemainsReadOnly() throws {
+        let volume = try PascalVolume(data: Fixture.diskCopyImage(sectors: image(), withTags: true))
+        XCTAssertFalse(volume.supportsEditing)
+        XCTAssertThrowsError(try volume.addingFiles([PascalFileItem(name: "NEW", data: Data([1]))]))
+    }
+
+    func testEditsUntaggedDiskCopyAndRebuildsChecksum() throws {
+        let original = Fixture.diskCopyImage(sectors: image(), withTags: false)
+        let volume = try PascalVolume(data: original)
+        let edited = try volume.addingFiles([PascalFileItem(name: "NEW", data: Data([1, 2, 3]))])
+        XCTAssertEqual(try DiskImageInspection(data: edited).format, .diskCopy42)
+        let reopened = try PascalVolume(data: edited)
+        XCTAssertEqual(try reopened.data(for: try XCTUnwrap(reopened.entries.last)), Data([1, 2, 3]))
+    }
+
+    func testAddingFilesPreservesLittleEndianDirectory() throws {
+        let volume = try PascalVolume(data: image(littleEndian: true))
+        let edited = try PascalVolume(data: volume.addingFiles([
+            PascalFileItem(name: "NEW", data: Data([4, 5]))
+        ]))
+        XCTAssertEqual(try edited.data(for: try XCTUnwrap(edited.entries.last)), Data([4, 5]))
     }
 
     func testInspectionDistinguishesDataAndBlankAndRejectsBadChecksum() throws {

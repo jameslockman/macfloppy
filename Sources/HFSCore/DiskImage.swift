@@ -27,6 +27,7 @@ struct DiskImage: Sendable {
     let sectors: Data
     private let header: Data
     let tags: Data
+    private let padding: Data
 
     var supportsForkReplacement: Bool { tags.isEmpty }
 
@@ -39,6 +40,7 @@ struct DiskImage: Sendable {
             sectors = data
             header = Data()
             tags = Data()
+            padding = Data()
             return
         }
         if data.count >= 84, try reader.u8(0) <= 63, try reader.u16(82) == 0x0100 {
@@ -73,6 +75,7 @@ struct DiskImage: Sendable {
             self.sectors = sectors
             header = try reader.data(0, 84)
             self.tags = tags
+            self.padding = Data(data.suffix(padding))
             return
         }
         if data.starts(with: [0x1f, 0x8b]) || data.starts(with: [0x50, 0x4b, 0x03, 0x04]) {
@@ -88,6 +91,7 @@ struct DiskImage: Sendable {
         sectors = data
         header = Data()
         tags = Data()
+        padding = Data()
     }
 
     func replacingSectors(with replacement: Data) throws -> Data {
@@ -104,7 +108,23 @@ struct DiskImage: Sendable {
         return result
     }
 
-    private static func checksum(_ data: Data) -> UInt32 {
+    func replacingTaggedSectors(with replacement: Data, tags replacementTags: Data) throws -> Data {
+        guard format == .diskCopy42, !tags.isEmpty else {
+            throw HFSError.unsupported("tagged sector replacement requires a tagged Disk Copy 4.2 image")
+        }
+        guard replacement.count == sectors.count, replacementTags.count == tags.count else {
+            throw HFSError.invalid("replacement image changed sector-data or tag length")
+        }
+        var result = header
+        result.put32(Self.checksum(replacement), at: 72)
+        result.put32(Self.checksum(Data(replacementTags.dropFirst(12))), at: 76)
+        result.append(replacement)
+        result.append(replacementTags)
+        result.append(padding)
+        return result
+    }
+
+    static func checksum(_ data: Data) -> UInt32 {
         var sum: UInt32 = 0
         for offset in stride(from: 0, to: data.count, by: 2) {
             sum = sum &+ (UInt32(data[offset]) << 8 | UInt32(data[offset + 1]))

@@ -79,6 +79,27 @@ final class LisaVolumeTests: XCTestCase {
         XCTAssertEqual(contents.last, 0x42)
     }
 
+    func testTaggedSectorReplacementPreservesPaddingAndUpdatesBothChecksums() throws {
+        let original = twiggyImage()
+        let image = try DiskImage(data: original)
+        var sectors = image.sectors
+        var tags = image.tags
+        sectors[100] ^= 0x80
+        tags[100] ^= 0x40
+        let replacement = try image.replacingTaggedSectors(with: sectors, tags: tags)
+        let parsed = try DiskImage(data: replacement)
+        XCTAssertEqual(parsed.sectors, sectors)
+        XCTAssertEqual(parsed.tags, tags)
+        XCTAssertEqual(replacement.suffix(996), original.suffix(996))
+        XCTAssertEqual(original, twiggyImage())
+        XCTAssertThrowsError(try image.replacingSectors(with: sectors))
+        XCTAssertThrowsError(try image.replacingTaggedSectors(with: sectors.dropLast(), tags: tags))
+        XCTAssertThrowsError(try image.replacingTaggedSectors(with: sectors, tags: tags.dropLast()))
+
+        let raw = try DiskImage(data: Data(repeating: 0, count: 2048))
+        XCTAssertThrowsError(try raw.replacingTaggedSectors(with: raw.sectors, tags: Data()))
+    }
+
     func testTwiggyRejectsCorruptOrAmbiguousLabelsAndPadding() throws {
         let image = twiggyImage()
         let tagStart = 84 + 1702 * 512
@@ -153,6 +174,7 @@ final class LisaVolumeTests: XCTestCase {
         sectors.put16(6, at: catalog + 54 + 36)
         sfile(5, hint: 4, size: 513)
         map(4, [(5, 1), (badExtent ? 800 : 7, 1)])
+        label(4, 0xfffb, 0, 0x7ff, 0x7ff)
         label(5, corruptTag ? 6 : 5, 0, 0x7ff, 0x7ff)
         label(7, 5, 1, 5, 0x7ff)
         sectors[(base + 5) * 512] = 0x41
@@ -172,6 +194,23 @@ final class LisaVolumeTests: XCTestCase {
         XCTAssertEqual(data.first, 0x41)
         XCTAssertEqual(data.last, 0x42)
         XCTAssertEqual(try volume.data(for: volume.entries[1]), Data())
+    }
+
+    func testReplacingSameLengthFileIsStagedAndPreservesOtherData() throws {
+        let original = image()
+        let volume = try LisaVolume(data: original)
+        let file = volume.entries[0]
+        let replacement = Data(repeating: 0x58, count: file.size)
+        let edited = try volume.replacingFileData(replacement, for: file)
+        let updated = try LisaVolume(data: edited)
+        XCTAssertEqual(try updated.data(for: updated.entries[0]), replacement)
+        XCTAssertEqual(try volume.data(for: file).first, 0x41)
+        XCTAssertEqual(try updated.data(for: updated.entries[1]), Data())
+        XCTAssertEqual(try DiskImage(data: edited).tags, try DiskImage(data: original).tags)
+        XCTAssertThrowsError(try volume.replacingFileData(replacement.dropLast(), for: file))
+        XCTAssertThrowsError(try volume.replacingFileData(Data(), for: volume.entries[1]))
+        let damaged = try LisaVolume(data: image(corruptTag: true))
+        XCTAssertThrowsError(try damaged.replacingFileData(replacement, for: damaged.entries[0]))
     }
 
     func testRejectsCorruptLabelsAndOutOfBoundsExtents() throws {

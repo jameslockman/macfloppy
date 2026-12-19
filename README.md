@@ -4,7 +4,8 @@ MacFloppy is a macOS app and command-line utility for working with classic
 Macintosh floppy disk images. Browse and edit HFS and MFS images, preserve
 classic data and resource forks, and export files to macOS. Changes to an open
 image are staged in memory until you save them. Supported tagged Lisa OS 1, 2 and 3
-images and Pascal filesystem images can be browsed and exported read-only.
+images and Pascal filesystem images can be browsed and exported. Experimental
+document copying and deletion are available on some Lisa OS 2 and 3 images.
 
 ## Installing MacFloppy
 
@@ -57,7 +58,7 @@ floppies generally mount using macOS's own support.
 | Raw 400K or 800K MFS | Yes | Yes, when unlocked | 400K or 800K |
 | Uncompressed Disk Copy 4.2 (DC42), containing supported HFS or MFS | Yes | Yes, if no sector tags and the filesystem permits edits | No; new images are raw |
 | DC42 with sector tags, containing supported HFS or MFS | Yes | No; tags are preserved by refusing edits | No |
-| Tagged 400K DC42 containing Lisa OS 2 or 3 | Browse and export raw file bytes | No | No |
+| Tagged 400K DC42 containing Lisa OS 2 or 3 | Browse and export raw file bytes | Experimental document copying and deletion on supported OS 3 layouts | No |
 | Tagged Twiggy DC42 containing Lisa OS 1 | Browse and export raw file bytes | No | No |
 | Block-ordered raw or DC42 Pascal filesystem, including MacWorks 3.0 Boot | Browse and export raw file bytes | No | No |
 
@@ -75,6 +76,26 @@ tree that needs its own overflow extents.
 Lisa support is limited to tagged Twiggy OS 1 and 400K microfloppy OS 2/3
 images with supported file maps and catalog structures. Lisa OS 1 pipe and
 event-channel entries are omitted with a warning; they are not regular files.
+When an Office Desktop catalog is available, choose **Desktop** to browse
+its named objects and folders, or **Raw files** for the filesystem listing.
+Desktop objects with one backing file export under the Desktop name; objects
+with multiple backing files export as folders containing the original filenames.
+Objects without backing files are marked and cannot be extracted as raw files. Folder
+exports skip these objects. The Desktop view displays decoded Lisa tool icons
+when a supported `ICON` file is available, and caches those icon files locally
+for reuse across images. Applications without a recognized icon use a generic
+symbol. Hover over an item for its type. A missing backing file does not by
+itself establish that an object is empty. All extracted file contents remain
+unconverted.
+On supported OS 2 and 3 Desktop images, copy and paste documents or stationery, drag
+them between images to copy, or choose **Delete...**. Changes are staged until
+Save or Save As. Dragging a supported document to Finder offers a raw file (when
+it has one backing file) or a `.macfloppylisa` package preserving its Office
+record and backing files. Drop or paste packages into a supported Desktop of the
+same OS version to restore them. These experimental operations reject unsupported catalogs,
+names and allocation layouts, including OS 2 catalog hash collisions; OS 1 remains
+read-only. Copying between OS versions is not supported. Keep original
+backups and verify edited images in Lisa OS.
 ProFile images are not supported.
 MacWorks Plus Boot has data but no supported filesystem has been identified;
 MacFloppy displays an explanatory message rather than a file list. An

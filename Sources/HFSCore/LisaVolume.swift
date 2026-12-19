@@ -18,7 +18,21 @@ public struct ReadOnlyEntry: Sendable, Identifiable {
     public let name: String
     public let isDirectory: Bool
     public let size: Int
+    public let isExtractable: Bool
+    public let typeDescription: String?
     let fileID: Int?
+
+    init(id: Int, parentID: Int, name: String, isDirectory: Bool, size: Int,
+         isExtractable: Bool = true, typeDescription: String? = nil, fileID: Int?) {
+        self.id = id
+        self.parentID = parentID
+        self.name = name
+        self.isDirectory = isDirectory
+        self.size = size
+        self.isExtractable = isExtractable
+        self.typeDescription = typeDescription
+        self.fileID = fileID
+    }
 }
 
 public typealias LisaEntry = ReadOnlyEntry
@@ -225,6 +239,45 @@ public struct LisaVolume: ReadOnlyDiskVolume {
         }
         return try LisaReader(image: image, base: base, files: sfiles, mapOffset: mapOffset,
                               oldFileMap: oldFileMap, tagIndex: tagIndex).file(id)
+    }
+
+    func replacingFileData(_ replacement: Data, for entry: LisaEntry) throws -> Data {
+        guard !oldFileMap else {
+            throw LisaError.unsupported("replacing Lisa 1 file data")
+        }
+        guard let actual = entries.first(where: { $0.id == entry.id }),
+              let id = actual.fileID, replacement.count == actual.size, actual.size > 0 else {
+            throw LisaError.unsupported("Lisa file replacement requires an existing nonempty file of the same size")
+        }
+        let reader = LisaReader(image: image, base: base, files: sfiles, mapOffset: mapOffset,
+                                oldFileMap: oldFileMap, tagIndex: tagIndex)
+        _ = try reader.file(id)
+        let hint = sfiles[id].hint
+        let tags = Binary(bytes: image.tags)
+        guard id <= Int(Int16.max), hint > 0, hint < image.sectors.count / 512 - base,
+              try tags.u16((base + hint) * 12 + 4) == UInt16(bitPattern: -Int16(id)),
+              try tags.u16((base + hint) * 12 + 6) == 0 else {
+            throw LisaError.invalid("Lisa file hint label does not match the file")
+        }
+        let leader = Binary(bytes: try reader.page(hint))
+        let count = Int(try leader.u16(mapOffset + 6))
+        var sectorData = image.sectors
+        var position = 0
+        for index in 0..<count {
+            let start = Int(try leader.u32(mapOffset + 8 + index * 6))
+            let length = Int(try leader.u16(mapOffset + 12 + index * 6))
+            for block in start..<(start + length) where position < replacement.count {
+                let size = min(512, replacement.count - position)
+                let offset = (base + block) * 512
+                sectorData.replaceSubrange(offset..<(offset + size),
+                                           with: replacement[position..<(position + size)])
+                position += size
+            }
+        }
+        guard position == replacement.count else {
+            throw LisaError.invalid("Lisa file extent map does not cover replacement data")
+        }
+        return try image.replacingTaggedSectors(with: sectorData, tags: image.tags)
     }
 }
 
