@@ -2,10 +2,10 @@ import Foundation
 import Darwin
 import HFSCore
 
-public enum HFSImageSave {
-    public static func saveCopy(_ image: Data, to output: URL) throws {
+private enum ImageSave {
+    static func saveCopy(_ image: Data, to output: URL, validate: (Data) throws -> Void) throws {
         guard output.isFileURL else { throw MediaError.message("Output must be a local file URL") }
-        _ = try HFSVolume(data: image)
+        try validate(image)
         try MediaIO.create(image, at: output)
         guard try MediaIO.readImage(output) == image else {
             throw MediaError.message("Saved copy read-back failed; inspect the output before using it.")
@@ -13,9 +13,10 @@ public enum HFSImageSave {
     }
 
     /// Replaces a regular image file only when it still contains the last loaded/saved bytes.
-    public static func save(_ image: Data, to output: URL, replacing expected: Data) throws {
+    static func save(_ image: Data, to output: URL, replacing expected: Data,
+                     validate: (Data) throws -> Void) throws {
         guard output.isFileURL else { throw MediaError.message("Output must be a local file URL") }
-        _ = try HFSVolume(data: image)
+        try validate(image)
         guard access(output.path, W_OK) == 0 else { throw MediaIO.posix("image is not writable") }
         let fd = open(output.path, O_RDONLY | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK)
         guard fd >= 0 else { throw MediaIO.posix("lock image for saving") }
@@ -28,6 +29,7 @@ public enum HFSImageSave {
               try MediaIO.read(fd, count: expected.count) == expected else {
             throw MediaError.message("Image changed, is locked, or is not a single regular file. Save As a new copy instead.")
         }
+
         let temporary = output.deletingLastPathComponent()
             .appendingPathComponent(".MacFloppy-Save-\(UUID()).img")
         try MediaIO.create(image, at: temporary)
@@ -73,5 +75,57 @@ public enum HFSImageSave {
         guard try MediaIO.readImage(output) == image else {
             throw MediaError.message("Image was replaced, but saved read-back failed. Pending edits retained; inspect the output.")
         }
+    }
+}
+
+public enum HFSImageSave {
+    public static func saveCopy(_ image: Data, to output: URL) throws {
+        try ImageSave.saveCopy(image, to: output) { _ = try HFSVolume(data: $0) }
+    }
+
+    public static func save(_ image: Data, to output: URL, replacing expected: Data) throws {
+        try ImageSave.save(image, to: output, replacing: expected) { _ = try HFSVolume(data: $0) }
+    }
+}
+
+public enum LisaImageSave {
+    private static func validate(_ image: Data) throws {
+        let volume = try LisaVolume(data: image)
+        guard [2, 3].contains(volume.version), try LisaDesktopVolume(volume: volume) != nil else {
+            throw LisaError.unsupported("saving requires a Lisa OS 2 or 3 Office Desktop image")
+        }
+    }
+
+    public static func saveDeserializedCopy(_ image: Data, to output: URL) throws -> LisaDeserializationReport {
+        let result = try LisaApplicationDiskDeserializer.deserialize(image)
+        try ImageSave.saveCopy(result.image, to: output) {
+            try LisaApplicationDiskDeserializer.validateDeserialized($0)
+        }
+        return result.report
+    }
+
+    public static func saveCopy(_ image: Data, to output: URL) throws {
+        try ImageSave.saveCopy(image, to: output, validate: validate)
+    }
+
+    public static func save(_ image: Data, to output: URL, replacing expected: Data) throws {
+        try ImageSave.save(image, to: output, replacing: expected, validate: validate)
+    }
+}
+
+public enum PascalImageSave {
+    private static func validate(_ image: Data) throws {
+        let volume = try PascalVolume(data: image)
+        guard volume.supportsEditing else {
+            throw PascalError.invalid("tagged Pascal images remain read-only")
+        }
+    }
+
+    public static func saveCopy(_ image: Data, to output: URL) throws {
+        try ImageSave.saveCopy(image, to: output, validate: validate)
+    }
+
+    public static func save(_ image: Data, to output: URL, replacing expected: Data) throws {
+        try ImageSave.save(image, to: output, replacing: expected, validate: validate)
     }
 }

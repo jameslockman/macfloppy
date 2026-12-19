@@ -33,18 +33,23 @@ MACFLOPPY_SKIP_BUILD_EXPORT=1 bash scripts/build-app.sh
 
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
 FINAL_ZIP="$RELEASE_DIR/MacFloppy-$VERSION.zip"
-for artifact in "$FINAL_ZIP" "release/MacFloppy-$VERSION.zip"; do
-    if [[ -e "$artifact" || -L "$artifact" ]]; then
-        echo "Refusing to overwrite existing release artifact: $artifact" >&2
-        exit 1
-    fi
-done
+DISTRIBUTION_ZIP="release/MacFloppy-$VERSION.zip"
+if [[ -e "$DISTRIBUTION_ZIP" || -L "$DISTRIBUTION_ZIP" ]]; then
+    echo "Refusing to overwrite existing release artifact: $DISTRIBUTION_ZIP" >&2
+    exit 1
+fi
+if [[ -L "$FINAL_ZIP" || -d "$FINAL_ZIP" ]]; then
+    echo "Refusing to replace non-file build artifact: $FINAL_ZIP" >&2
+    exit 1
+fi
 
 STAGING_DIR=$(mktemp -d "${TMPDIR:-/tmp}/macfloppy-notary.XXXXXX")
 SUBMISSION_ZIP="$STAGING_DIR/MacFloppy.app.zip"
 NOTARY_RESULT="$STAGING_DIR/notary-result.json"
+FINAL_ZIP_TEMP=""
 cleanup() {
     rm -f "$SUBMISSION_ZIP" "$NOTARY_RESULT"
+    if [[ -n "$FINAL_ZIP_TEMP" ]]; then rm -f "$FINAL_ZIP_TEMP"; fi
     rmdir "$STAGING_DIR"
 }
 trap cleanup EXIT
@@ -87,7 +92,10 @@ xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 spctl --assess --type execute --verbose=2 "$APP"
 
-ditto -c -k --sequesterRsrc --keepParent "$APP" "$FINAL_ZIP"
+FINAL_ZIP_TEMP=$(mktemp "$RELEASE_DIR/.MacFloppy-final.XXXXXXXX")
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$FINAL_ZIP_TEMP"
+mv -f "$FINAL_ZIP_TEMP" "$FINAL_ZIP"
+FINAL_ZIP_TEMP=""
 bash scripts/export-release.sh notarized "$FINAL_ZIP"
 echo "Notarized app: $APP"
 echo "Distribution ZIP: $FINAL_ZIP"

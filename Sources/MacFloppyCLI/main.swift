@@ -4,7 +4,7 @@ import HFSCore
 import FloppyIO
 
 let usage = """
-MacFloppy - classic HFS and 400K/800K MFS, read-only by default
+MacFloppy - classic HFS, MFS, Pascal and Lisa OS disk images
   macfloppy inspect IMAGE
   macfloppy list IMAGE
   macfloppy extract IMAGE NEW_DIRECTORY
@@ -14,6 +14,9 @@ MacFloppy - classic HFS and 400K/800K MFS, read-only by default
   macfloppy restore IMAGE --device /dev/diskN --confirm-erase /dev/diskN --backup NEW_BACKUP
 
 Images may be raw or uncompressed Disk Copy 4.2 classic HFS or 400K/800K MFS (not HFS+/partitioned images).
+Tagged 400K Disk Copy 4.2 Lisa OS 2 and 3 images support inspect, list and raw extraction only.
+Tagged Twiggy Disk Copy images containing Lisa OS 1 support inspect, list and raw extraction only.
+Pascal filesystem images support inspect, list and raw extraction only.
 MFS supports listing, export, and fork replacement with resizing; its displayed IDs are synthetic, not MFS file numbers.
 replace-fork writes a NEW image in the original format; HFS requires identical fork length.
 Disk Copy images with sector tags are read-only. restore accepts RAW images only.
@@ -60,7 +63,48 @@ func run(_ arguments: [String]) throws {
     }
     let expected = ["inspect": 2, "list": 2, "extract": 3, "fork": 5, "replace-fork": 6]
     guard let count = expected[command], arguments.count == count else { throw MediaError.message(usage) }
-    let volume = try HFSVolume(data: MediaIO.readImage(url(arguments[1])))
+    let image = try MediaIO.readImage(url(arguments[1]))
+    let inspection = try DiskImageInspection(data: image)
+    let readOnly: (any ReadOnlyDiskVolume)?
+    if LisaVolume.recognizes(image) {
+        readOnly = try LisaVolume(data: image)
+    } else if PascalVolume.recognizes(image) {
+        readOnly = try PascalVolume(data: image)
+    } else {
+        readOnly = nil
+    }
+    if let disk = readOnly {
+        for warning in disk.warnings {
+            FileHandle.standardError.write(Data("Warning: \(warning)\n".utf8))
+        }
+        switch command {
+        case "inspect":
+            print("\(disk.formatDescription): \(disk.name)")
+            print("\(inspection.format.rawValue); read-only; \(disk.entries.count) entries")
+        case "list":
+            for entry in disk.entries {
+                let record: [String: Any] = ["id": entry.id, "parentID": entry.parentID, "name": entry.name,
+                                            "directory": entry.isDirectory, "dataBytes": entry.size]
+                let data = try JSONSerialization.data(withJSONObject: record, options: [.sortedKeys])
+                FileHandle.standardOutput.write(data + Data([10]))
+            }
+        case "extract":
+            try ReadOnlyExport.export(disk, to: url(arguments[2]))
+            print("Extracted raw file bytes to \(arguments[2]).")
+        default:
+            throw MediaError.message("\(disk.formatDescription) images are read-only and do not have Macintosh forks.")
+        }
+        return
+    }
+    if !inspection.hasMacintoshSignature {
+        let detail = inspection.hasData ? "Disk contains data" : "Disk sector data is blank"
+        if command == "inspect" {
+            print("\(inspection.format.rawValue): \(detail); no supported filesystem was recognized.")
+            return
+        }
+        throw MediaError.message("\(detail), but no supported filesystem was recognized; no files can be displayed or extracted.")
+    }
+    let volume = try HFSVolume(data: image)
     if volume.fileSystem == .hfs && !volume.cleanlyUnmounted {
         FileHandle.standardError.write(Data("Warning: volume was not cleanly unmounted; recovery reads only.\n".utf8))
     }
