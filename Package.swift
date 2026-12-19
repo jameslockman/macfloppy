@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "MacFloppy",
-    platforms: [.macOS("15.4")],
+    platforms: [.macOS("14.0")],
     products: [
         .library(name: "HFSCore", targets: ["HFSCore"]),
         .executable(name: "macfloppy", targets: ["MacFloppyCLI"]),

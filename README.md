@@ -9,7 +9,7 @@ document copying and deletion are available on some Lisa OS 2 and 3 images.
 
 ## Installing MacFloppy
 
-MacFloppy requires macOS 15.4 or later on an Apple Silicon or Intel Mac.
+MacFloppy requires macOS 14.0 or later on an Apple Silicon or Intel Mac.
 Find the latest release on the [project's Releases page](https://github.com/jameslockman/macfloppy/releases).
 To install a signed, notarized release:
 
@@ -458,6 +458,11 @@ the distribution ZIP. The script does not create or notarize a DMG, install
 the app, or register/approve the privileged helper. Apple credentials remain
 in Keychain; notarization itself still requires a network connection and valid
 developer account.
+
+## Acknowledgments
+
+Thanks to 68kMLA user Builder68 for suggesting macOS Sonoma support and
+providing compatibility fixes and icon-decoding improvements.
 
 ## Project status
 
