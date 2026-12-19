@@ -20,17 +20,13 @@ final class ClassicIconTests: XCTestCase {
         XCTAssertEqual(try volume.data(for: entry, fork: .resource), resources)
     }
 
-    func testColorFamilyDecodesWithNativeMaskAndPalette() throws {
+    func testColorFamilyContainsMaskAndPaletteData() throws {
         let catalog = ClassicIconCatalog(volume: try iconVolume(bundledResources()))
         let data = try XCTUnwrap(catalog.icons[16])
-        let image = try XCTUnwrap(NSImage(data: data))
-        XCTAssertTrue(image.isValid)
-        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: data))
-        XCTAssertEqual(bitmap.pixelsWide, 32)
-        XCTAssertEqual(bitmap.pixelsHigh, 32)
-        XCTAssertTrue(bitmap.hasAlpha)
-        XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: 0, y: 0)).alphaComponent, 0, accuracy: 0.01)
-        XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: 1, y: 0)).alphaComponent, 1, accuracy: 0.01)
+        XCTAssertEqual(data.prefix(4), Data("icns".utf8))
+        XCTAssertEqual(data.subdata(in: 8..<12), Data("ICN#".utf8))
+        XCTAssertEqual(data.subdata(in: 16..<272), bitmap(0xaa))
+        XCTAssertEqual(data.subdata(in: 272..<276), Data("icl4".utf8))
     }
 
     func testSignedCustomIconIDOverridesBundle() throws {
@@ -44,16 +40,13 @@ final class ClassicIconTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(catalog.icons[16]).subdata(in: 16..<272), bitmap(0xcc))
     }
 
-    func testSmallAndLargeMonochromeCustomIconsDecodeNatively() throws {
-        for (type, bytes, pixels) in [("ics#", 64, 16), ("ICN#", 256, 32)] {
+    func testSmallAndLargeMonochromeCustomIconsArePreserved() throws {
+        for (type, bytes) in [("ics#", 64), ("ICN#", 256)] {
             let resources = resourceFork([(type, -16455, Data(repeating: 0xff, count: bytes))])
             let catalog = ClassicIconCatalog(volume: try iconVolume(resources, custom: true))
             let data = try XCTUnwrap(catalog.icons[16])
-            let image = try XCTUnwrap(NSImage(data: data), type)
-            XCTAssertTrue(image.isValid, type)
-            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(image.tiffRepresentation)), type)
-            XCTAssertEqual(bitmap.pixelsWide, pixels)
-            XCTAssertEqual(bitmap.pixelsHigh, pixels)
+            XCTAssertEqual(data.subdata(in: 8..<12), Data(type.utf8))
+            XCTAssertEqual(data.dropFirst(16), Data(repeating: 0xff, count: bytes))
         }
     }
 

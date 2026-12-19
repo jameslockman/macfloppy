@@ -3,7 +3,7 @@ import AppKit
 import HFSCore
 import FloppyIO
 import UniformTypeIdentifiers
-import ServiceManagement
+@preconcurrency import ServiceManagement
 
 private struct PreparedImage: Sendable {
     let volume: HFSVolume
@@ -216,10 +216,11 @@ final class Model: ObservableObject {
         thumbnailIDs = catalog.thumbnailIDs
         iconDiagnostics = catalog.diagnostics
         for (id, data) in catalog.icons {
-            if let image = NSImage(data: data), image.isValid {
+            let image = ClassicIconImage.isFamily(data) ? ClassicIconImage.decode(data) : NSImage(data: data)
+            if let image, image.isValid {
                 icons[id] = image
             } else {
-                iconDiagnostics[id] = "macOS could not decode the recovered classic icon family."
+                iconDiagnostics[id] = "Could not decode the recovered icon."
             }
 
         }
